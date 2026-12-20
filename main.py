@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PC28 Telegram follow-betting worker. Version 13.
+"""PC28 Telegram follow-betting worker. Version 14.
 
-Conservative correlation using Telegram event timestamps (not cross-chat message
-IDs), durable send locks, buffered winner lists, and name-only settlement.
+Chronological winner-list correlation across numeric/hash period labels, durable
+send locks, buffered winner lists, and name-only settlement.
 Telegram live operation is not claimed tested.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 13
+VERSION = 14
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -154,18 +154,18 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
 
         version = old.get("version")
         migration_needs_review = False
-        if version in (10, 11, 12):
+        if version in (10, 11, 12, 13):
             old["version"] = VERSION
             old.setdefault("round_sequence", 0)
             old.setdefault("active_key", None)
             old.setdefault("rounds", {})
             old.setdefault("pending_winner_lists", [])
-            # V10-V12 did not persist cross-chat event timestamps. An unsettled
-            # provisional wager therefore cannot be safely correlated after
-            # upgrade; preserve it and pause rather than guess its issue.
+            # Preserve V13 records and timestamps as-is. V10-V12 did not
+            # persist reliable cross-chat timestamps, so only those versions
+            # need conservative review of provisional unsettled wagers.
             for key, r in old.get("rounds", {}).items():
                 if isinstance(r, dict):
-                    if r.get("issue") == key:
+                    if version in (10, 11, 12) and r.get("issue") == key:
                         r["issue"] = None
                         r["issue_provisional"] = True
                         if r.get("bet_status") not in ("settled", "not_sent") and r.get("attempts"):
@@ -460,6 +460,15 @@ class Engine:
         self, message_id: int, text: str, winner_ts: float,
         issue: int | None = None,
     ) -> str | None:
+        """Attach a winner list by exact numeric issue, else FIFO chronology.
+
+        Some Wp28 winner lists label their period with a 32-character hash,
+        while the stop notice uses a numeric period. Those identifiers are
+        different formats and cannot be compared. In that case, pair the list
+        with the oldest confirmed, stopped, unsettled round preceding it.
+        This preserves chronological one-list-per-round ordering and avoids
+        the old 'multiple candidates => wait forever' deadlock.
+        """
         candidates = []
         for key, r in self.s["rounds"].items():
             if (
@@ -469,14 +478,32 @@ class Engine:
                 and not r.get("verified")
                 and winner_ts >= float(r["stop_ts"])
             ):
-                if issue is None or str(r.get("stop_issue", r.get("issue"))) == str(issue):
-                    candidates.append((key, r))
-        if len(candidates) != 1:
+                stored_issue = r.get("stop_issue", r.get("issue"))
+                if issue is not None and stored_issue is not None:
+                    if str(stored_issue) != str(issue):
+                        continue
+                candidates.append((key, r))
+        if not candidates:
             return None
+        if issue is not None:
+            exact = [
+                (k, r) for k, r in candidates
+                if str(r.get("stop_issue", r.get("issue"))) == str(issue)
+            ]
+            if len(exact) == 1:
+                candidates = exact
+            elif len(exact) > 1:
+                candidates = exact
+        # A hash-style winner issue (or no issue at all) is correlated by
+        # chronological queue, not by comparing unrelated ID formats.
+        candidates.sort(key=lambda item: (float(item[1].get("stop_ts") or 0), item[0]))
         key, r = candidates[0]
         r["winner_message_id"] = message_id
         r["winner_text"] = text
         r["winner_ts"] = winner_ts
+        r["winner_external_issue"] = re.search(
+            r"期号\s*[:：]?\s*([0-9a-fA-F]{16,64})", text or ""
+        ).group(1) if re.search(r"期号\s*[:：]?\s*([0-9a-fA-F]{16,64})", text or "") else None
         return key
 
 
@@ -704,9 +731,18 @@ async def run_worker() -> None:
                 save_state(state)
                 log.info("收到结果频道消息ID=%s", mid)
 
+    # Re-process persisted winner lists immediately after restart. In V13,
+    # a hash-labelled list could remain pending even after its stop notice had
+    # already been attached; waiting for another stop/receipt would deadlock.
+    await retry_pending_winners()
+    save_state(state)
+    if state["paused"]:
+        await client.disconnect()
+        raise RuntimeError("结算保护暂停：" + state.get("pause_reason", "未知原因"))
+
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
-    log.info("监听启动：他人成功回执触发；本人成功锁定；本人明确失败才可重试")
+    log.info("V14监听启动：他人成功回执触发；本人成功锁定；中奖名单按期号或时间顺序关联")
     try:
         await client.run_until_disconnected()
     finally:
