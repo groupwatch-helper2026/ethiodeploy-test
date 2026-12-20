@@ -288,8 +288,17 @@ def attach_bet_receipt(message_id: int, text: str):
             and r.get("receipt_message_id") is None
         ]
     candidates = [r for r in candidates if r and r.get("bet_status") in ("sending", "sent") and r.get("receipt_message_id") is None]
+
+    # 修改仅限于这里：
+    # 哈希期号无法解析成数字、且无法唯一关联时，不再因此触发暂停。
+    # 不把这条回执认定为成功，也不推进关数。
     if len(candidates) != 1:
-        pause(f"收到疑似本人投注回执，但无法唯一关联期号；消息ID={message_id}，请人工核对")
+        log.warning(
+            "收到疑似本人投注回执，但无法唯一关联期号；不因哈希期号关联失败而暂停；"
+            "消息ID=%s；候选数量=%s",
+            message_id,
+            len(candidates),
+        )
         return True
 
     r = candidates[0]
