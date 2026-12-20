@@ -8,31 +8,10 @@
 
 
 
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
-"""
-Telegram PC28 11关监控程序
-
-安全模式：
-AUTO_BET_ENABLED=false
-TEST_MODE=true
-
-本版本只进行测试/只读监控，不发送真实投注。
-
-主要修复：
-1. 使用 StringSession。
-2. 历史消息只在启动时扫描一次。
-3. 不在每条新消息到来时重复扫描几千条历史。
-4. 历史读取改为顺序执行，避免并发触发 FloodWait。
-5. 只处理启动后新产生、且已经被下一条停止下注通知关闭的期数。
-6. 缺少中奖名单、庄家汇总、哈希或PC28结果时不推进关数。
-7. 期号不连续时暂停。
-8. 豹子/豹豹统一归类为大单。
-9. 只识别自己的名字和对应中奖类型。
-10. 同一期测试投注只记录一次。
-"""
-
+"""PC28 11-level Telegram monitor. SAFE: simulated bets only; never sends bets."""
 import asyncio
 import json
 import logging
@@ -40,53 +19,24 @@ import os
 import re
 import sys
 import time
-
 from pathlib import Path
-from dataclasses import dataclass
 from typing import Optional
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
 
-
-# ============================================================
-# 一、配置
-# ============================================================
-
+# ---------------- Configuration ----------------
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-TELEGRAM_SESSION = os.environ["TELEGRAM_SESSION"].strip()
-
+SESSION = os.environ["TELEGRAM_SESSION"].strip()
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
-
-USER_NAME = os.getenv(
-    "USER_NAME",
-    "❄️❄️雪雪爆款"
-)
-
-AUTO_BET_ENABLED = (
-    os.getenv("AUTO_BET_ENABLED", "false").lower() == "true"
-)
-
-TEST_MODE = (
-    os.getenv("TEST_MODE", "true").lower() == "true"
-)
-
-BET_COMMAND_PREFIX = os.getenv("BET_COMMAND_PREFIX", "#")
-
-HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "3000"))
-
+USER_NAME = os.getenv("USER_NAME", "❄️❄️雪雪爆款")
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 
-# 实时消息缓存上限
-CACHE_LIMIT = 5000
-
-
-# ============================================================
-# 二、11关投注表
-# ============================================================
+# Deliberately hard-coded safe mode. This version has NO send_message call.
+AUTO_BET_ENABLED = False
+TEST_MODE = True
 
 BET_LEVELS = {
     1: ("大单", "小双", 215),
@@ -101,1014 +51,457 @@ BET_LEVELS = {
     10: ("大双", "小单", 144722),
     11: ("大单", "小双", 231431),
 }
-
-TYPE_WORDS = ("大单", "小双", "大双", "小单")
-
 WINNER_TITLE = "恭喜在Wp28游戏中获胜的用户"
-
 BANKER_TITLE = "庄家本局输赢与余额汇总"
-
-
-# ============================================================
-# 三、日志
-# ============================================================
+HASH_RE = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])")
+TYPE_WORDS = ("大单", "小双", "大双", "小单")
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
-
 log = logging.getLogger("pc28-monitor")
 
 
-# ============================================================
-# 四、状态管理
-# ============================================================
-
 def fresh_state():
     return {
+        "version": 4,
         "level": 1,
         "paused": False,
         "pause_reason": "",
-        "last_verified_issue": None,
+        "last_bet_chat_id": 0,
+        "last_result_chat_id": 0,
         "processed_issues": [],
-        "tested_odds_issues": [],
+        "simulated_issues": [],
         "rounds": {},
-        "pending_bet": None,
         "started_at": int(time.time()),
     }
 
 
+def save_state():
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE_FILE)
+
+
 def load_state():
-
     if not STATE_FILE.exists():
-        log.info("没有旧状态文件，初始关数为第1关")
-        return fresh_state()
-
-    try:
-        data = json.loads(
-            STATE_FILE.read_text("utf-8")
-        )
-
         s = fresh_state()
-        s.update(data)
-
-        if (
-            not isinstance(s["level"], int)
-            or s["level"] not in BET_LEVELS
-        ):
-            raise ValueError("关数不合法")
-
-        if not isinstance(s["processed_issues"], list):
-            raise ValueError("processed_issues 格式错误")
-
-        if not isinstance(s["tested_odds_issues"], list):
-            raise ValueError("tested_odds_issues 格式错误")
-
-        # 旧版本遗留的未确认投注不能自动忽略
-        old_pending = s.get("pending_bet")
-
-        if old_pending:
+        return s
+    try:
+        old = json.loads(STATE_FILE.read_text("utf-8"))
+        # Keep the previously stored level, but never silently trust old state logic.
+        if old.get("version") != 4:
+            s = fresh_state()
+            old_level = old.get("level", 1)
+            s["level"] = old_level if isinstance(old_level, int) and old_level in BET_LEVELS else 1
+            old_bet_id = old.get("last_bet_chat_id")
+            old_result_id = old.get("last_result_chat_id")
+            # Migrate only the level and message cursors. Do not carry forward
+            # old round decisions because their verification rules differed.
+            old_pending = old.get("pending_bet")
+            pending_is_safe_test_record = (not old_pending) or (
+                isinstance(old_pending, dict) and old_pending.get("status") == "test_only"
+            )
+            if (
+                isinstance(old_bet_id, int) and old_bet_id > 0
+                and isinstance(old_result_id, int) and old_result_id > 0
+                and not old.get("rounds") and pending_is_safe_test_record
+            ):
+                s["last_bet_chat_id"] = old_bet_id
+                s["last_result_chat_id"] = old_result_id
+                if old.get("paused"):
+                    s["paused"] = True
+                    s["pause_reason"] = old.get("pause_reason") or "旧状态文件原本已暂停"
+                log.warning(
+                    "旧状态文件已安全迁移：保留第%s关和消息ID，不继承旧核验结果",
+                    s["level"],
+                )
+                return s
             s["paused"] = True
             s["pause_reason"] = (
-                "发现旧版本未确认投注记录，"
-                "需要人工核对，禁止自动继续"
+                "检测到旧版本状态文件，或缺少可靠消息游标/存在未结算记录；"
+                "已保留关数并暂停，需按实际中断情况核对历史。"
             )
-
-        log.info("状态文件读取成功，当前关数=%s", s["level"])
-
+            return s
+        s = fresh_state()
+        s.update(old)
+        if s["level"] not in BET_LEVELS:
+            raise ValueError("状态文件关数不在1至11范围内")
         return s
-
-    except Exception as e:
-
-        log.exception("状态文件读取失败")
-
+    except Exception as exc:
         s = fresh_state()
         s["paused"] = True
-        s["pause_reason"] = f"状态文件异常：{e}"
-
+        s["pause_reason"] = f"状态文件无法安全读取：{exc}"
         return s
 
 
 state = load_state()
+lock = asyncio.Lock()
 
 
-def save_state():
-
-    STATE_FILE.parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    tmp = STATE_FILE.with_suffix(".tmp")
-
-    tmp.write_text(
-        json.dumps(
-            state,
-            ensure_ascii=False,
-            indent=2
-        ),
-        encoding="utf-8"
-    )
-
-    tmp.replace(STATE_FILE)
-
-
-def pause(reason):
-
+def pause(reason: str):
     state["paused"] = True
     state["pause_reason"] = reason
-
     save_state()
-
-    log.error("程序暂停：%s", reason)
-
-
-# ============================================================
-# 五、消息结构
-# ============================================================
-
-@dataclass
-class Msg:
-    id: int
-    date: float
-    text: str
+    log.error("程序进入暂停保护：%s", reason)
 
 
-bet_messages = []
-result_messages = []
-
-startup_bet_max_id = 0
-startup_result_max_id = 0
-
-history_ready = False
-
-processing_lock = asyncio.Lock()
+def parse_issue(text: str) -> Optional[int]:
+    m = re.search(r"期号\s*[:：]?\s*(\d+)", text)
+    return int(m.group(1)) if m else None
 
 
-# ============================================================
-# 六、消息解析
-# ============================================================
-
-HASH_RE = re.compile(
-    r"(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])"
-)
-
-STOP_RE = re.compile(
-    r"(?:🚫\s*)?期号\s*[:：]?\s*(\d+)\s*停止下注"
-)
-
-ODDS_ISSUE_RE = re.compile(
-    r"期号\s*[:：]?\s*(\d+)"
-)
-
-PC28_PATTERNS = (
-
-    re.compile(
-        r"(?:📢\s*)?"
-        r"(?P<issue>\d+)\s*期\s*"
-        r"(?P<a>\d)\s*\+\s*"
-        r"(?P<b>\d)\s*\+\s*"
-        r"(?P<c>\d)\s*=\s*"
-        r"(?P<total>\d+)\s*"
-        r"(?P<label>[^\r\n]*)"
-    ),
-
-    re.compile(
-        r"(?:📢\s*)?"
-        r"期号\s*[:：]?\s*(?P<issue>\d+)"
-        r"[^\r\n]*?"
-        r"(?P<a>\d)\s*\+\s*"
-        r"(?P<b>\d)\s*\+\s*"
-        r"(?P<c>\d)\s*=\s*"
-        r"(?P<total>\d+)\s*"
-        r"(?P<label>[^\r\n]*)"
-    ),
-)
-
-
-def parse_stop(text):
-
-    m = STOP_RE.search(text)
-
-    if not m:
+def parse_odds(text: str) -> Optional[int]:
+    if "赔率" not in text and "封盘时间" not in text:
         return None
-
-    return int(m.group(1))
-
-
-def normalize_type(text):
-
-    text = text.replace(" ", "")
-
-    if "豹子" in text or "豹豹" in text:
-        return "大单"
-
-    found = [
-        t for t in TYPE_WORDS
-        if t in text
-    ]
-
-    if len(found) == 1:
-        return found[0]
-
-    return None
+    return parse_issue(text)
 
 
-def parse_pc28(text):
+def parse_stop(text: str) -> Optional[int]:
+    m = re.search(r"期号\s*[:：]?\s*(\d+)\s*停止下注", text)
+    return int(m.group(1)) if m else None
 
-    m = None
 
-    for pattern in PC28_PATTERNS:
-
-        m = pattern.search(text)
-
-        if m:
-            break
-
-    if not m:
-        return None
-
-    issue = int(m.group("issue"))
-
-    nums = [
-        int(m.group("a")),
-        int(m.group("b")),
-        int(m.group("c")),
-    ]
-
-    total = int(m.group("total"))
-
-    label = (m.group("label") or "").strip()
-
-    if sum(nums) != total:
-        raise ValueError(
-            f"PC28和值不一致：{nums}，和值={total}"
-        )
-
-    leopard = (
-        "豹子" in text
-        or "豹豹" in text
+def parse_pc28(text: str):
+    # Expected examples: 3520776期 7+7+7=21 豹豹 豹子
+    m = re.search(
+        r"(?:(?:📢\s*)?(?P<issue>\d+)\s*期|期号\s*[:：]?\s*(?P<issue2>\d+))"
+        r"[^\r\n]*?(?P<a>\d)\s*\+\s*(?P<b>\d)\s*\+\s*(?P<c>\d)\s*=\s*(?P<total>\d+)",
+        text,
     )
-
-    if leopard:
-
-        category = "大单"
-
-    else:
-
-        size = "大" if total >= 14 else "小"
-
-        parity = "双" if total % 2 == 0 else "单"
-
-        category = size + parity
-
-    declared = normalize_type(label)
-
-    if declared and declared != category:
-
-        if not leopard:
-
-            raise ValueError(
-                f"PC28文字类型与计算结果不一致："
-                f"{declared} != {category}"
-            )
-
-    return {
-        "issue": issue,
-        "numbers": nums,
-        "sum": total,
-        "type": category,
-        "raw_label": label,
-        "leopard_override": leopard,
-    }
-
-
-def extract_hash(text):
-
-    values = HASH_RE.findall(text)
-
-    values = list(set(
-        x.lower() for x in values
-    ))
-
-    if len(values) != 1:
+    if not m:
         return None
+    issue = int(m.group("issue") or m.group("issue2"))
+    nums = [int(m.group("a")), int(m.group("b")), int(m.group("c"))]
+    total = int(m.group("total"))
+    if sum(nums) != total:
+        raise ValueError(f"PC28和值不一致：{nums}相加不等于{total}")
+    leopard = "豹子" in text or "豹豹" in text
+    if leopard:
+        result_type = "大单"
+    else:
+        result_type = ("大" if total >= 14 else "小") + ("双" if total % 2 == 0 else "单")
+        declared = {word for word in TYPE_WORDS if word in text}
+        if len(declared) > 1 or (declared and result_type not in declared):
+            raise ValueError(
+                f"PC28文字类型与和值计算不一致：计算={result_type}，文字={sorted(declared)}"
+            )
+    return {"issue": issue, "numbers": nums, "sum": total, "type": result_type}
 
-    return values[0]
+
+def extract_hash(text: str):
+    found = set(HASH_RE.findall(text))
+    return next(iter(found)).lower() if len(found) == 1 else None
 
 
-def parse_own_winner(text):
-
+def own_winner_status(text: str):
+    """Only read the user's own winner line; never use other players' lines."""
     if WINNER_TITLE not in text:
+        return "not_a_list", None
+    if len(text) >= 4080:
         return "uncertain", None
-
-    own_lines = [
-        line
-        for line in text.splitlines()
-        if USER_NAME in line
-    ]
-
-    # 标题存在，完整消息内容中没有本人名字
-    # 按用户规则：完整名单无人中奖或没有本人名字，视为未中奖
+    if not extract_hash(text):
+        return "uncertain", None
+    own_lines = [line for line in text.splitlines() if USER_NAME in line]
     if not own_lines:
+        # Empty or non-empty complete list: absence is determined only from this full titled message.
         return "absent", None
-
     found = set()
-
     for line in own_lines:
-
         if "豹子" in line or "豹豹" in line:
             found.add("大单")
-
-        for t in TYPE_WORDS:
-
-            if t in line:
-                found.add(t)
-
+        found.update(t for t in TYPE_WORDS if t in line)
     if len(found) == 1:
-
         return "present", next(iter(found))
-
     return "uncertain", None
 
 
-def parse_odds(text):
-
-    if "赔率" not in text and "封盘时间" not in text:
-        return None
-
-    m = ODDS_ISSUE_RE.search(text)
-
-    if not m:
-        return None
-
-    return int(m.group(1))
-
-
-# ============================================================
-# 七、历史消息读取
-# ============================================================
-
-async def get_messages_once(client, entity, limit):
-
-    output = []
-
-    async for m in client.iter_messages(
-        entity,
-        limit=limit,
-        reverse=True
-    ):
-
-        if not m.id or not m.message:
-            continue
-
-        output.append(
-            Msg(
-                id=m.id,
-                date=m.date.timestamp(),
-                text=m.message
-            )
-        )
-
-    return output
-
-
-async def initial_history_scan(client, bet_entity, result_entity):
-
-    global bet_messages
-    global result_messages
-    global startup_bet_max_id
-    global startup_result_max_id
-    global history_ready
-
-    log.info("开始一次性历史扫描")
-
-    try:
-
-        # 重要：顺序读取，不使用 gather 并发请求
-        bet_messages = await get_messages_once(
-            client,
-            bet_entity,
-            HISTORY_LIMIT
-        )
-
-        log.info(
-            "投注群历史读取完成：%s条",
-            len(bet_messages)
-        )
-
-        result_messages = await get_messages_once(
-            client,
-            result_entity,
-            HISTORY_LIMIT
-        )
-
-        log.info(
-            "开奖结果历史读取完成：%s条",
-            len(result_messages)
-        )
-
-        startup_bet_max_id = max(
-            (m.id for m in bet_messages),
-            default=0
-        )
-
-        startup_result_max_id = max(
-            (m.id for m in result_messages),
-            default=0
-        )
-
-        # 历史数据只作为启动前消息基线。
-        # 不根据不完整历史直接恢复关数。
-        history_ready = True
-
-        log.info(
-            "历史扫描完成：投注群=%s，开奖结果=%s",
-            len(bet_messages),
-            len(result_messages)
-        )
-
-        log.info(
-            "启动消息基线：群ID=%s，结果ID=%s",
-            startup_bet_max_id,
-            startup_result_max_id
-        )
-
-        log.warning(
-            "启动历史不自动推进关数；"
-            "只从启动后完整收到的新期数开始核验"
-        )
-
-    except FloodWaitError as e:
-
-        pause(
-            f"历史扫描触发Telegram限流：需要等待{e.seconds}秒。"
-            "本次不重复发起历史扫描"
-        )
-
-    except Exception as e:
-
-        pause(f"历史扫描失败：{e}")
-
-    finally:
-
-        if not history_ready:
-            log.error("历史基线未建立，程序保持暂停保护")
-
-
-# ============================================================
-# 八、缓存新消息
-# ============================================================
-
-def add_message(cache, msg):
-
-    if any(x.id == msg.id for x in cache):
-        return
-
-    cache.append(msg)
-
-    cache.sort(key=lambda x: x.id)
-
-    if len(cache) > CACHE_LIMIT:
-
-        del cache[:-CACHE_LIMIT]
-
-
-# ============================================================
-# 九、整期配对
-# ============================================================
-
-def build_closed_rounds():
-
-    stops = []
-
-    for m in bet_messages:
-
-        issue = parse_stop(m.text)
-
-        if issue is not None:
-            stops.append((m, issue))
-
-    stops.sort(key=lambda x: x[0].id)
-
-    pc_results = {}
-
-    for m in result_messages:
-
-        try:
-
-            parsed = parse_pc28(m.text)
-
-            if not parsed:
-                continue
-
-            issue = parsed["issue"]
-
-            if issue in pc_results:
-
-                old = pc_results[issue]["data"]
-
-                if old != parsed:
-
-                    raise ValueError(
-                        f"同一期出现冲突PC28结果：{issue}"
-                    )
-
-            pc_results[issue] = {
-                "data": parsed,
-                "msg": m
-            }
-
-        except ValueError:
-            raise
-
-    completed = []
-
-    # 只有下一条停止下注通知出现后，
-    # 上一期的消息窗口才算关闭。
-    for i in range(len(stops) - 1):
-
-        stop_msg, issue = stops[i]
-
-        next_stop_msg, _ = stops[i + 1]
-
-        # 只处理程序启动后的新期数
-        if stop_msg.id <= startup_bet_max_id:
-            continue
-
-        window = [
-            m for m in bet_messages
-            if stop_msg.id < m.id < next_stop_msg.id
-        ]
-
-        winners = [
-            m for m in window
-            if WINNER_TITLE in m.text
-        ]
-
-        bankers = [
-            m for m in window
-            if BANKER_TITLE in m.text
-        ]
-
-        # 缺少消息时不能当作无人中奖
-        if len(winners) != 1 or len(bankers) != 1:
-            log.warning(
-                "第%s期尚不能核验：中奖名单=%s，庄家汇总=%s",
-                issue,
-                len(winners),
-                len(bankers)
-            )
-            continue
-
-        winner_msg = winners[0]
-        banker_msg = bankers[0]
-
-        wh = extract_hash(winner_msg.text)
-        bh = extract_hash(banker_msg.text)
-
-        if not wh or not bh:
-
-            log.warning(
-                "第%s期哈希无法唯一读取，暂停该期核验",
-                issue
-            )
-            continue
-
-        if wh != bh:
-
-            log.error(
-                "第%s期中奖名单哈希与庄家汇总哈希不一致",
-                issue
-            )
-            continue
-
-        # PC28数字期号必须与停止下注期号相同
-        if issue not in pc_results:
-
-            log.warning(
-                "第%s期缺少相同数字期号的PC28结果",
-                issue
-            )
-            continue
-
-        own_status, own_type = parse_own_winner(
-            winner_msg.text
-        )
-
-        if own_status == "uncertain":
-
-            log.warning(
-                "第%s期本人中奖状态无法唯一确认",
-                issue
-            )
-            continue
-
-        completed.append({
-
-            "issue": issue,
-
-            "stop_message_id": stop_msg.id,
-
-            "winner_message_id": winner_msg.id,
-
-            "banker_message_id": banker_msg.id,
-
-            "hash": wh,
-
-            "pc28": pc_results[issue]["data"],
-
-            "pc28_message_id": pc_results[issue]["msg"].id,
-
-            "own_status": own_status,
-
-            "own_type": own_type,
-
-        })
-
-    completed.sort(
-        key=lambda x: x["issue"]
-    )
-
-    return completed
-
-
-# ============================================================
-# 十、连续期号核验和关数推进
-# ============================================================
-
-def apply_verified_round(rd):
-
-    if state["paused"]:
-        return
-
-    issue = int(rd["issue"])
-
-    issue_text = str(issue)
-
-    if issue_text in state["processed_issues"]:
-        return
-
-    last_issue = state["last_verified_issue"]
-
-    # 后续期号必须连续，不能跳过中间期数
-    if last_issue is not None:
-
-        expected = int(last_issue) + 1
-
-        if issue != expected:
-
-            pause(
-                f"期号不连续：上一期={last_issue}，"
-                f"当前期={issue}，应为{expected}。"
-                "禁止跳过期数"
-            )
-
-            return
-
-    current_level = state["level"]
-
-    if rd["own_status"] == "present":
-
-        allowed_types = BET_LEVELS[current_level][:2]
-
-        own_type = rd["own_type"]
-
-        if own_type not in allowed_types:
-
-            pause(
-                f"{issue}期本人中奖类型={own_type}，"
-                f"但当前第{current_level}关投注类型为"
-                f"{allowed_types}，需要人工核对"
-            )
-
-            return
-
-        state["level"] = 1
-
-        log.info(
-            "第%s期：本人命中，当前第%s关，重置为第1关",
-            issue,
-            current_level
-        )
-
-    elif rd["own_status"] == "absent":
-
-        if current_level == 11:
-
-            state["level"] = 1
-
-            log.info(
-                "第%s期：第11关未命中，重新回到第1关",
-                issue
-            )
-
-        else:
-
-            state["level"] = current_level + 1
-
-            log.info(
-                "第%s期：本人未中奖，第%s关进入第%s关",
-                issue,
-                current_level,
-                state["level"]
-            )
-
-    else:
-
-        pause(
-            f"{issue}期本人中奖状态不明确"
-        )
-
-        return
-
-    state["last_verified_issue"] = issue
-
-    state["processed_issues"].append(issue_text)
-
-    state["rounds"][issue_text] = rd
-
-    state["processed_issues"] = (
-        state["processed_issues"][-5000:]
-    )
-
-    save_state()
-
-    log.info(
-        "本期核验完成：期号=%s，下一关=%s",
-        issue,
-        state["level"]
-    )
-
-
-async def process_closed_rounds():
-
-    async with processing_lock:
-
-        if state["paused"]:
-            return
-
-        try:
-
-            rounds = build_closed_rounds()
-
-            if not rounds:
-                return
-
-            for rd in rounds:
-
-                if state["paused"]:
-                    break
-
-                apply_verified_round(rd)
-
-        except Exception as e:
-
-            pause(f"整期核验异常：{e}")
-
-
-# ============================================================
-# 十一、测试投注指令
-# ============================================================
-
-def build_bet_command(level):
-
+def is_banker(text: str):
+    return BANKER_TITLE in text
+
+
+def round_for(issue: int):
+    key = str(issue)
+    return state["rounds"].setdefault(key, {
+        "issue": issue,
+        "odds_message_id": None,
+        "odds_seen": False,
+        "bet_level": None,
+        "simulated_command": None,
+        "stop_message_id": None,
+        "winner_message_id": None,
+        "winner_text": None,
+        "banker_message_id": None,
+        "banker_hash": None,
+        "winner_hash": None,
+        "pc28": None,
+        "pc28_message_id": None,
+        "verified": False,
+    })
+
+
+def simulated_command(level: int):
     a, b, amount = BET_LEVELS[level]
-
-    return (
-        f"{BET_COMMAND_PREFIX} "
-        f"{a}{amount} {b}{amount}"
-    )
+    return f"# {a}{amount} {b}{amount}"
 
 
-async def test_bet(odds_issue):
-
-    if state["paused"]:
-
+def attach_winner_or_banker(message_id: int, text: str):
+    # Associate the message with the stop window immediately before its message ID.
+    open_rounds = [r for r in state["rounds"].values() if r.get("stop_message_id")]
+    if not open_rounds:
         log.warning(
-            "程序处于暂停状态，不生成投注指令"
+            "收到中奖名单/庄家汇总，但此前没有对应的停止下注通知；不关联。消息ID=%s",
+            message_id,
         )
-
         return
-
-    issue_text = str(odds_issue)
-
-    if issue_text in state["tested_odds_issues"]:
-
-        log.info(
-            "期号%s已经生成过测试指令，不重复生成",
-            odds_issue
-        )
-
+    eligible = [r for r in open_rounds if r["stop_message_id"] < message_id]
+    eligible.sort(key=lambda item: item["stop_message_id"])
+    if not eligible:
+        pause(f"消息ID={message_id}的中奖名单/庄家汇总无法关联到停止下注窗口")
         return
-
-    level = state["level"]
-
-    command = build_bet_command(level)
-
-    # 本版本不执行真实发送
-    log.info(
-        "[测试/只读] 本应发送：%s；期号=%s；第%s关",
-        command,
-        odds_issue,
-        level
-    )
-
-    state["tested_odds_issues"].append(issue_text)
-
-    state["tested_odds_issues"] = (
-        state["tested_odds_issues"][-5000:]
-    )
-
+    r = eligible[-1]
+    later_stops = [
+        x["stop_message_id"] for x in open_rounds
+        if x["stop_message_id"] > r["stop_message_id"]
+    ]
+    if later_stops and message_id > min(later_stops):
+        pause(f"消息ID={message_id}跨越了下一期停止下注通知，无法确定期号归属")
+        return
+    if WINNER_TITLE in text:
+        if r["winner_message_id"] is not None and r["winner_message_id"] != message_id:
+            pause(f"第{r['issue']}期出现多条中奖名单，无法确定完整名单")
+            return
+        r["winner_message_id"] = message_id
+        r["winner_text"] = text
+        r["winner_hash"] = extract_hash(text)
+        if not r["winner_hash"]:
+            pause(f"第{r['issue']}期中奖名单缺少唯一32位哈希")
+    elif is_banker(text):
+        if r["banker_message_id"] is not None and r["banker_message_id"] != message_id:
+            pause(f"第{r['issue']}期出现多条庄家汇总，无法确定对应关系")
+            return
+        r["banker_message_id"] = message_id
+        r["banker_hash"] = extract_hash(text)
+        if not r["banker_hash"]:
+            pause(f"第{r['issue']}期庄家汇总缺少唯一32位哈希")
     save_state()
 
 
-# ============================================================
-# 十二、实时消息监听
-# ============================================================
-
-async def handle_new_message(event, bet_entity, result_entity):
-
-    if not history_ready:
+def verify_ready_rounds():
+    if state["paused"]:
         return
-
-    text = event.raw_text or ""
-
-    if not text:
-        return
-
-    chat_id = event.chat_id
-
-    msg = Msg(
-        id=event.id,
-        date=event.date.timestamp(),
-        text=text
-    )
-
-    # 投注群消息
-    if chat_id == bet_entity.id:
-
-        add_message(
-            bet_messages,
-            msg
+    # Process in ascending numeric issue order. Do not leapfrog an earlier round.
+    rounds = sorted(state["rounds"].values(), key=lambda r: r["issue"])
+    for r in rounds:
+        issue = str(r["issue"])
+        if r["verified"] or issue in state["processed_issues"]:
+            continue
+        needed = (
+            r["odds_seen"] and r["stop_message_id"] and r["winner_message_id"]
+            and r["banker_message_id"] and r["pc28"]
         )
-
-        odds_issue = parse_odds(text)
-
-        if odds_issue is not None:
-
-            await test_bet(odds_issue)
-
-        # 新停止下注通知可能关闭上一期窗口
-        if parse_stop(text) is not None:
-
-            await process_closed_rounds()
-
-        # 新中奖名单/庄家消息到来时重新检查缓存
+        if not needed:
+            break
+        if r["odds_message_id"] is None or r["issue"] != int(issue):
+            pause(f"第{issue}期缺少有效赔率通知或期号关联")
+            return
+        if r["odds_message_id"] >= r["stop_message_id"]:
+            pause(f"第{issue}期赔率通知与停止下注通知的消息顺序异常")
+            return
         if (
-            WINNER_TITLE in text
-            or BANKER_TITLE in text
+            r["winner_hash"] is None or r["banker_hash"] is None
+            or r["winner_hash"] != r["banker_hash"]
         ):
+            pause(f"第{issue}期中奖名单与庄家汇总哈希缺失或不一致")
+            return
+        if r["pc28"].get("issue") != r["issue"]:
+            pause(f"第{issue}期停止下注期号与PC28数字期号不一致")
+            return
+        status, own_type = own_winner_status(r["winner_text"] or "")
+        if status not in ("present", "absent"):
+            pause(f"第{issue}期中奖名单内容不完整或本人中奖类型无法识别")
+            return
+        bet_level = r.get("bet_level")
+        if bet_level not in BET_LEVELS:
+            pause(f"第{issue}期没有保存当时的投注关数，不能判断输赢")
+            return
+        if status == "present":
+            allowed = BET_LEVELS[bet_level][:2]
+            if own_type not in allowed:
+                pause(
+                    f"第{issue}期本人中奖类型{own_type}不属于当时第{bet_level}关的两项投注，暂停核对"
+                )
+                return
+            state["level"] = 1
+            log.info(
+                "整期核验完成：期号=%s；本人中奖类型=%s；当时第%s关命中；关数重置为第1关",
+                issue, own_type, bet_level,
+            )
+        else:
+            state["level"] = 1 if bet_level == 11 else bet_level + 1
+            log.info(
+                "整期核验完成：期号=%s；完整中奖名单没有本人名字；第%s关失败，下一关=%s",
+                issue, bet_level, state["level"],
+            )
+        r["verified"] = True
+        r["decision"] = status
+        state["processed_issues"].append(issue)
+        state["processed_issues"] = state["processed_issues"][-5000:]
+        save_state()
 
-            await process_closed_rounds()
 
-    # PC28开奖结果频道消息
-    elif chat_id == result_entity.id:
+async def latest_id(client, entity):
+    msg = await client.get_messages(entity, limit=1)
+    return int(msg[0].id) if msg else 0
 
-        add_message(
-            result_messages,
-            msg
-        )
-
-        if parse_pc28(text):
-
-            await process_closed_rounds()
-
-
-# ============================================================
-# 十三、主程序
-# ============================================================
 
 async def main():
+    if not SESSION:
+        raise RuntimeError("TELEGRAM_SESSION为空，请检查EthioDeploy环境变量")
+    if state["paused"]:
+        raise RuntimeError("状态文件处于暂停保护：" + state["pause_reason"])
 
-    if not TELEGRAM_SESSION:
-
-        raise RuntimeError(
-            "TELEGRAM_SESSION为空，请检查EthioDeploy环境变量"
-        )
-
-    log.info(
-        "程序启动，正在检查Telegram Session"
-    )
-
-    client = TelegramClient(
-        StringSession(TELEGRAM_SESSION),
-        API_ID,
-        API_HASH,
-        flood_sleep_threshold=60
-    )
-
+    client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
     await client.start()
-
-    log.info("Telegram登录连接成功")
-
     bet_entity = await client.get_entity(BET_CHAT)
-
     result_entity = await client.get_entity(RESULT_CHAT)
 
-    log.info(
-        "监控启动：投注群=%s，开奖结果频道=%s",
-        BET_CHAT,
-        RESULT_CHAT
+    # Establish a startup baseline. Old history is deliberately NOT used to
+    # advance levels. If messages arrived while the worker was offline, pause.
+    current_bet_id, current_result_id = await asyncio.gather(
+        latest_id(client, bet_entity), latest_id(client, result_entity)
     )
-
-    log.info(
-        "AUTO_BET_ENABLED=%s TEST_MODE=%s 当前关数=%s",
-        AUTO_BET_ENABLED,
-        TEST_MODE,
-        state["level"]
-    )
-
-    # 注册一个统一的新消息监听器
-    @client.on(
-        events.NewMessage(
-            chats=[bet_entity, result_entity]
-        )
-    )
-    async def on_new_message(event):
-
-        try:
-
-            await handle_new_message(
-                event,
-                bet_entity,
-                result_entity
-            )
-
-        except FloodWaitError as e:
-
-            pause(
-                f"实时消息处理触发Telegram限流：{e.seconds}秒"
-            )
-
-        except Exception as e:
-
-            pause(
-                f"实时消息处理异常：{e}"
-            )
-
-            log.exception("实时消息处理错误")
-
-    # 只在启动时扫描一次历史
-    try:
-
-        await initial_history_scan(
-            client,
-            bet_entity,
-            result_entity
-        )
-
-    except FloodWaitError as e:
-
+    old_bet_id = int(state.get("last_bet_chat_id", 0))
+    old_result_id = int(state.get("last_result_chat_id", 0))
+    if old_bet_id and current_bet_id > old_bet_id:
         pause(
-            f"启动历史扫描限流：{e.seconds}秒"
+            f"重启期间投注群有未处理消息：保存ID={old_bet_id}，当前最新ID={current_bet_id}；"
+            "需按实际中断时间核对历史"
         )
-
-    if history_ready:
-
-        log.info(
-            "消息监听器已注册，等待Telegram新消息"
+        await client.disconnect()
+        raise RuntimeError(state["pause_reason"])
+    if old_result_id and current_result_id > old_result_id:
+        pause(
+            f"重启期间开奖结果频道有未处理消息：保存ID={old_result_id}，当前最新ID={current_result_id}；"
+            "需核对历史"
         )
+        await client.disconnect()
+        raise RuntimeError(state["pause_reason"])
 
-    else:
+    state["last_bet_chat_id"] = current_bet_id
+    state["last_result_chat_id"] = current_result_id
+    save_state()
 
-        log.error(
-            "历史基线未成功建立，程序保持保护状态"
-        )
+    log.info("Telegram登录成功；监控群=%s；开奖结果频道=%s", BET_CHAT, RESULT_CHAT)
+    log.info(
+        "安全模式：AUTO_BET_ENABLED=%s TEST_MODE=%s；当前第%s关",
+        AUTO_BET_ENABLED, TEST_MODE, state["level"],
+    )
+    log.info(
+        "启动消息基线：投注群ID=%s；开奖结果频道ID=%s",
+        current_bet_id, current_result_id,
+    )
+    log.warning("历史消息不会自动推进关数；只处理启动基线之后新收到的消息")
 
-    await client.run_until_disconnected()
+    async def on_bet(event):
+        async with lock:
+            msg = event.message
+            text = msg.message or ""
+            mid = int(msg.id or 0)
+            log.info("收到投注群新消息：ID=%s；文本前120字=%r", mid, text[:120])
+            state["last_bet_chat_id"] = max(state["last_bet_chat_id"], mid)
+            if state["paused"]:
+                log.error("程序已暂停，忽略业务处理")
+                save_state()
+                return
 
+            odds_issue = parse_odds(text)
+            if odds_issue is not None:
+                r = round_for(odds_issue)
+                if not r["odds_seen"]:
+                    r["odds_seen"] = True
+                    r["odds_message_id"] = mid
+                    r["bet_level"] = state["level"]
+                    command = simulated_command(state["level"])
+                    r["simulated_command"] = command
+                    state["simulated_issues"].append(str(odds_issue))
+                    state["simulated_issues"] = state["simulated_issues"][-5000:]
+                    log.info(
+                        "[模拟投注，不会发送到Telegram] 期号=%s；第%s关；指令=%s",
+                        odds_issue, state["level"], command,
+                    )
+                else:
+                    log.info("重复赔率通知：期号=%s；不重复生成模拟投注", odds_issue)
+                save_state()
 
-# ============================================================
-# 十四、启动入口
-# ============================================================
+            stop_issue = parse_stop(text)
+            if stop_issue is not None:
+                r = round_for(stop_issue)
+                if r["stop_message_id"] is not None and r["stop_message_id"] != mid:
+                    pause(f"第{stop_issue}期出现重复停止下注通知")
+                    return
+                r["stop_message_id"] = mid
+                log.info("识别停止下注通知：期号=%s；消息ID=%s", stop_issue, mid)
+                save_state()
+
+            if WINNER_TITLE in text or is_banker(text):
+                attach_winner_or_banker(mid, text)
+            verify_ready_rounds()
+            save_state()
+
+    async def on_result(event):
+        async with lock:
+            msg = event.message
+            text = msg.message or ""
+            mid = int(msg.id or 0)
+            log.info("收到开奖结果频道新消息：ID=%s；文本前120字=%r", mid, text[:120])
+            state["last_result_chat_id"] = max(state["last_result_chat_id"], mid)
+            if state["paused"]:
+                log.error("程序已暂停，忽略业务处理")
+                save_state()
+                return
+            try:
+                parsed = parse_pc28(text)
+            except Exception as exc:
+                pause(f"PC28结果解析异常：{exc}")
+                return
+            if parsed:
+                r = round_for(parsed["issue"])
+                if r["pc28"] and r["pc28"] != parsed:
+                    pause(f"第{parsed['issue']}期出现互相矛盾的PC28开奖结果")
+                    return
+                r["pc28"] = parsed
+                r["pc28_message_id"] = mid
+                log.info(
+                    "识别PC28开奖结果：期号=%s；和值=%s；类型=%s",
+                    parsed["issue"], parsed["sum"], parsed["type"],
+                )
+                save_state()
+                verify_ready_rounds()
+            else:
+                log.info("这条新消息不是可识别的PC28开奖结果")
+            save_state()
+
+    client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
+    client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
+    log.info("消息监听器已注册，开始持续监听新消息")
+    try:
+        await client.run_until_disconnected()
+    finally:
+        await client.disconnect()
+
 
 if __name__ == "__main__":
-
     try:
-
         asyncio.run(main())
-
     except KeyboardInterrupt:
-
-        log.info("程序收到退出信号")
-
-    except Exception:
-
-        log.exception("程序发生致命错误")
-
+        log.info("收到退出信号")
 
 
 
