@@ -4,6 +4,7 @@
 
 
 
+
 import os
 import re
 import asyncio
@@ -28,7 +29,7 @@ MY_NAME = "❄️❄️雪雪爆款"
 
 HISTORY_LIMIT = 500
 
-# 只读模式：禁止自动投注和状态修改
+# 只读：不投注、不修改状态文件
 READ_ONLY = True
 
 
@@ -54,28 +55,45 @@ BET_TYPES = ("大单", "小双", "大双", "小单")
 
 
 # ==================================================
-# 数据记录
+# 全局数据
 # ==================================================
 
 issue_records = {}
-hash_to_issue = {}
+
+# 当前群内消息窗口对应的数字期号
 active_issue = None
 
 
+# ==================================================
+# 创建期号记录
+# ==================================================
+
 def get_issue_record(issue):
 
+    issue = str(issue)
+
     if issue not in issue_records:
+
         issue_records[issue] = {
             "停止下注": False,
             "PC28开奖结果": None,
+
             "中奖名单哈希": None,
             "庄家汇总哈希": None,
-            "本人名单状态": None,
-            "本人中奖类型": None,
+
             "中奖名单已读取": False,
             "庄家汇总已读取": False,
-            "倒计时记录": [],
+
+            "本人名单状态": None,
+            "本人中奖类型": None,
+
+            "窗口已关闭": False,
+            "窗口开始时间": None,
+            "窗口结束时间": None,
+
+            "关联依据": "尚未关联",
             "关联异常": [],
+
             "消息数量": 0,
         }
 
@@ -83,24 +101,12 @@ def get_issue_record(issue):
 
 
 # ==================================================
-# 期号提取
+# 提取数字期号和哈希
 # ==================================================
-
-def extract_hash_issue(text):
-
-    match = re.search(
-        r"期号\s*[:：]\s*([a-fA-F0-9]{32})",
-        text
-    )
-
-    return match.group(1).lower() if match else None
-
 
 def extract_numeric_issue(text):
 
     patterns = [
-        r"停止下注.*?期号\s*[:：]\s*(\d+)",
-        r"👉\s*期号\s*[:：]\s*(\d+)",
         r"期号\s*[:：]\s*(\d+)",
         r"📢\s*(\d+)\s*期",
     ]
@@ -115,8 +121,25 @@ def extract_numeric_issue(text):
     return None
 
 
+def extract_hash_issue(text):
+
+    patterns = [
+        r"期号\s*[:：]\s*([a-fA-F0-9]{32})",
+        r"期号\s*[:：]\s*([a-fA-F0-9]{32})",
+    ]
+
+    for pattern in patterns:
+
+        match = re.search(pattern, text)
+
+        if match:
+            return match.group(1).lower()
+
+    return None
+
+
 # ==================================================
-# 本人中奖名单识别
+# 识别本人中奖信息
 # ==================================================
 
 def extract_my_result(text):
@@ -158,7 +181,6 @@ def classify_message(source, text):
         "哈希期号": None,
         "本人名单状态": None,
         "本人中奖类型": None,
-        "倒计时秒数": None,
         "开奖结果": None,
     }
 
@@ -188,6 +210,12 @@ def classify_message(source, text):
             result["消息类别"] = "庄家汇总"
             result["哈希期号"] = extract_hash_issue(text)
 
+        elif "封盘时间" in text and "开奖时间" in text:
+
+            # 赔率通知只识别类别。
+            # 不提取数字期号，不创建记录，不切换当前期号。
+            result["消息类别"] = "下一期赔率通知"
+
         elif (
             "即将封盘" in text
             or re.search(r"剩余\s*\d+\s*秒", text)
@@ -195,33 +223,9 @@ def classify_message(source, text):
 
             result["消息类别"] = "封盘倒计时"
 
-            match = re.search(
-                r"剩余\s*(\d+)\s*秒",
-                text
-            )
-
-            if match:
-                result["倒计时秒数"] = int(match.group(1))
-
-        elif "取消下注成功" in text:
-
-            result["消息类别"] = "取消下注成功"
-            result["哈希期号"] = extract_hash_issue(text)
-
-        elif text.strip() in ("取消", "取消下注"):
-
-            result["消息类别"] = "取消指令"
-
-        elif "封盘时间" in text and "开奖时间" in text:
-
-            # 赔率通知只记录类别。
-            # 绝不提取期号，也绝不创建开奖记录。
-            result["消息类别"] = "下一期赔率通知"
-
         elif MY_NAME in text and "投注成功" in text:
 
             result["消息类别"] = "本人投注回执"
-            result["哈希期号"] = extract_hash_issue(text)
 
         elif MY_NAME in text:
 
@@ -245,27 +249,10 @@ def classify_message(source, text):
 
 
 # ==================================================
-# 哈希关联
+# 群内消息窗口关联
 # ==================================================
 
-def get_hash_record(hash_issue):
-
-    if hash_issue in hash_to_issue:
-        return hash_to_issue[hash_issue]
-
-    if active_issue is None:
-        return None
-
-    hash_to_issue[hash_issue] = active_issue
-
-    return active_issue
-
-
-# ==================================================
-# 跨消息关联
-# ==================================================
-
-def associate_message(source, parsed):
+def associate_group_message(parsed, message):
 
     global active_issue
 
@@ -273,78 +260,96 @@ def associate_message(source, parsed):
     numeric_issue = parsed["数字期号"]
     hash_issue = parsed["哈希期号"]
 
-    # 停止下注：建立真实开奖期号
+    message_time = message.date
+
+    # --------------------------------------------------
+    # 真正的停止下注通知：开启新期窗口
+    # --------------------------------------------------
+
     if category == "停止下注通知":
 
-        if numeric_issue:
+        if not numeric_issue:
 
-            active_issue = numeric_issue
+            print("警告：停止下注消息没有识别出数字期号。")
+            return
+
+        numeric_issue = str(numeric_issue)
+
+        # 新一期开始，关闭上一期窗口
+        if active_issue is not None:
+
+            previous = get_issue_record(active_issue)
+
+            previous["窗口已关闭"] = True
+            previous["窗口结束时间"] = message_time
+
+        # 同一期重复出现停止下注通知
+        if numeric_issue == active_issue:
 
             record = get_issue_record(numeric_issue)
 
-            record["停止下注"] = True
-            record["消息数量"] += 1
+            record["关联异常"].append(
+                "同一期重复收到停止下注通知"
+            )
 
-    # 赔率通知：绝不创建期号记录
-    elif category == "下一期赔率通知":
+            return
+
+        active_issue = numeric_issue
+
+        record = get_issue_record(numeric_issue)
+
+        if record["停止下注"]:
+
+            record["关联异常"].append(
+                "同一期出现重复停止下注通知"
+            )
+
+        record["停止下注"] = True
+        record["窗口开始时间"] = message_time
+        record["窗口已关闭"] = False
+        record["消息数量"] += 1
+
+        print(
+            "已开启期号窗口：",
+            numeric_issue
+        )
 
         return
 
-    # 倒计时
-    elif category == "封盘倒计时":
+    # --------------------------------------------------
+    # 赔率通知绝不参与期号关联
+    # --------------------------------------------------
 
-        if active_issue:
+    if category == "下一期赔率通知":
+        return
 
-            record = get_issue_record(active_issue)
+    # --------------------------------------------------
+    # 中奖名单：只能关联当前群消息窗口
+    # --------------------------------------------------
 
-            record["倒计时记录"].append(
-                parsed["倒计时秒数"]
-            )
-
-            record["消息数量"] += 1
-
-    # PC28开奖结果
-    elif category == "PC28开奖结果":
-
-        if numeric_issue:
-
-            record = get_issue_record(numeric_issue)
-
-            new_result = parsed["开奖结果"]
-            old_result = record["PC28开奖结果"]
-
-            if old_result and old_result != new_result:
-
-                record["关联异常"].append(
-                    "同一期出现不同PC28开奖结果"
-                )
-
-            else:
-
-                record["PC28开奖结果"] = new_result
-
-            record["消息数量"] += 1
-
-    # 中奖名单
-    elif category == "中奖名单":
+    if category == "中奖名单":
 
         if not hash_issue:
+            print("警告：中奖名单缺少哈希期号。")
             return
 
-        target_issue = get_hash_record(hash_issue)
-
-        if not target_issue:
+        if active_issue is None:
+            print(
+                "警告：收到中奖名单，但当前没有有效停止下注窗口。"
+            )
             return
 
-        record = get_issue_record(target_issue)
+        record = get_issue_record(active_issue)
 
         old_hash = record["中奖名单哈希"]
 
         if old_hash and old_hash != hash_issue:
 
             record["关联异常"].append(
-                "同一期出现不同中奖名单哈希"
+                "同一窗口收到不同中奖名单哈希"
             )
+
+            return
 
         if record["中奖名单已读取"]:
 
@@ -354,9 +359,12 @@ def associate_message(source, parsed):
                 or record["本人中奖类型"]
                 != parsed["本人中奖类型"]
             ):
+
                 record["关联异常"].append(
-                    "同一期重复中奖名单内容不一致"
+                    "重复中奖名单中的本人信息不一致"
                 )
+
+                return
 
         record["中奖名单哈希"] = hash_issue
         record["中奖名单已读取"] = True
@@ -364,37 +372,97 @@ def associate_message(source, parsed):
         record["本人名单状态"] = parsed["本人名单状态"]
         record["本人中奖类型"] = parsed["本人中奖类型"]
 
+        record["关联依据"] = (
+            "群内停止下注窗口顺序关联，属于推定关联"
+        )
+
         record["消息数量"] += 1
 
-    # 庄家汇总
-    elif category == "庄家汇总":
+        print(
+            "中奖名单哈希已暂时关联到期号：",
+            active_issue
+        )
+
+        return
+
+    # --------------------------------------------------
+    # 庄家汇总：只能关联当前群消息窗口
+    # --------------------------------------------------
+
+    if category == "庄家汇总":
 
         if not hash_issue:
+            print("警告：庄家汇总缺少哈希期号。")
             return
 
-        target_issue = get_hash_record(hash_issue)
-
-        if not target_issue:
+        if active_issue is None:
+            print(
+                "警告：收到庄家汇总，但当前没有有效停止下注窗口。"
+            )
             return
 
-        record = get_issue_record(target_issue)
+        record = get_issue_record(active_issue)
 
         old_hash = record["庄家汇总哈希"]
 
         if old_hash and old_hash != hash_issue:
 
             record["关联异常"].append(
-                "同一期出现不同庄家汇总哈希"
+                "同一窗口收到不同庄家汇总哈希"
             )
+
+            return
 
         record["庄家汇总哈希"] = hash_issue
         record["庄家汇总已读取"] = True
 
+        record["关联依据"] = (
+            "群内停止下注窗口顺序关联，属于推定关联"
+        )
+
         record["消息数量"] += 1
+
+        print(
+            "庄家汇总哈希已暂时关联到期号：",
+            active_issue
+        )
+
+        return
 
 
 # ==================================================
-# 完整期号核验
+# PC28开奖结果关联
+# ==================================================
+
+def associate_result_message(parsed):
+
+    if parsed["消息类别"] != "PC28开奖结果":
+        return
+
+    numeric_issue = parsed["数字期号"]
+
+    if not numeric_issue:
+        return
+
+    record = get_issue_record(numeric_issue)
+
+    new_result = parsed["开奖结果"]
+    old_result = record["PC28开奖结果"]
+
+    if old_result and old_result != new_result:
+
+        record["关联异常"].append(
+            "同一期出现不同PC28开奖结果"
+        )
+
+        return
+
+    record["PC28开奖结果"] = new_result
+    record["消息数量"] += 1
+
+
+# ==================================================
+# 整期核验
 # ==================================================
 
 def verify_issue(issue, record):
@@ -425,19 +493,36 @@ def verify_issue(issue, record):
     if winner_hash and banker_hash:
 
         if winner_hash != banker_hash:
+
             problems.append(
-                "中奖名单和庄家汇总哈希不一致"
+                "中奖名单与庄家汇总哈希不一致"
             )
 
+    if not record["窗口已关闭"]:
+
+        problems.append(
+            "本期群消息窗口尚未关闭，等待下一期停止下注通知"
+        )
+
     if record["本人名单状态"] is None:
-        problems.append("本人名单状态尚未确认")
+
+        problems.append(
+            "本人名单状态尚未确认"
+        )
 
     if record["本人名单状态"] == "本人出现但类型不明确":
-        problems.append("本人中奖类型不明确")
+
+        problems.append(
+            "本人中奖类型不明确"
+        )
 
     if record["本人名单状态"] == "本人出现":
+
         if record["本人中奖类型"] not in BET_TYPES:
-            problems.append("本人中奖类型无效")
+
+            problems.append(
+                "本人中奖类型无效"
+            )
 
     if record["关联异常"]:
         problems.extend(record["关联异常"])
@@ -454,23 +539,17 @@ def simulate_levels():
     level = 1
     completed = []
 
-    # 只以真实停止下注记录作为历史模拟起点。
-    # 之前只有PC28结果、没有停止下注记录的期号，
-    # 视为历史读取窗口的前置残留，不参与模拟。
-
     stop_issues = sorted(
-        [
-            int(issue)
-            for issue, record in issue_records.items()
-            if record["停止下注"]
-        ]
+        int(issue)
+        for issue, record in issue_records.items()
+        if record["停止下注"]
     )
 
     print("\n")
     print("=" * 55)
     print("========== 11关历史模拟 ==========")
-    print("注意：从第一期有停止下注记录的期号开始。")
-    print("这不是正式关数恢复。")
+    print("模拟起点：第一期有停止下注记录的期号")
+    print("注意：这是从第1关开始的假设模拟，不是正式恢复。")
 
     if not stop_issues:
 
@@ -480,22 +559,19 @@ def simulate_levels():
 
     first_issue = stop_issues[0]
 
-    all_issue_numbers = sorted(
+    all_numbers = sorted(
         int(issue)
         for issue in issue_records
         if int(issue) >= first_issue
     )
 
-    if not all_issue_numbers:
+    if not all_numbers:
 
-        print("没有足够完整的数据进行模拟。")
+        print("没有足够数据。")
         print("=" * 55)
         return
 
-    last_issue = all_issue_numbers[-1]
-
-    # 从第一个真实停止下注期号开始，
-    # 必须逐期核验，不允许跳过中间缺失期号。
+    last_issue = all_numbers[-1]
 
     for number in range(first_issue, last_issue + 1):
 
@@ -503,8 +579,8 @@ def simulate_levels():
 
         if issue not in issue_records:
 
-            print("\n发现缺失期号：", issue)
-            print("无法确认这一期的完整记录，暂停模拟。")
+            print("\n缺失期号：", issue)
+            print("无法确认连续历史，暂停模拟。")
             break
 
         record = issue_records[issue]
@@ -519,7 +595,7 @@ def simulate_levels():
             print(
                 "\n期号",
                 issue,
-                "未完成核验，暂停关数模拟。"
+                "未完成核验，暂停模拟。"
             )
 
             print("原因：", problems)
@@ -544,17 +620,18 @@ def simulate_levels():
         else:
 
             print(
-                "\n期号",
-                issue,
-                "无法判断本人结果，暂停模拟。"
+                "\n本人结果无法判断，暂停模拟。"
             )
             break
 
         old_level = level
 
         if outcome == "中奖":
+
             level = 1
+
         else:
+
             level = 1 if level == 11 else level + 1
 
         completed.append({
@@ -569,16 +646,19 @@ def simulate_levels():
     for item in completed:
 
         print("\n期号：", item["期号"])
-        print("模拟投注关数：", item["原关数"])
+        print("模拟关数：", item["原关数"])
         print("模拟投注类型：", item["投注类型"])
         print("模拟金额：", item["金额"])
         print("本人结果：", item["本人结果"])
         print("下一关：", item["下一关"])
 
     if completed:
+
         print("\n模拟最后关数：", level)
+
     else:
-        print("\n没有足够完整的数据进行关数模拟。")
+
+        print("\n没有足够完整的数据进行模拟。")
 
     print("=" * 55)
 
@@ -593,7 +673,16 @@ def print_message(source, message):
 
     parsed = classify_message(source, text)
 
-    associate_message(source, parsed)
+    if source == "fgyl20":
+
+        associate_group_message(
+            parsed,
+            message
+        )
+
+    elif source == "@pc28":
+
+        associate_result_message(parsed)
 
     print("\n" + "=" * 55)
     print("来源：", source)
@@ -608,16 +697,13 @@ def print_message(source, message):
     if parsed["开奖结果"]:
         print("PC28开奖结果：", parsed["开奖结果"])
 
-    if parsed["倒计时秒数"] is not None:
-        print("倒计时秒数：", parsed["倒计时秒数"])
-
     print("原始消息：")
     print(text)
     print("=" * 55)
 
 
 # ==================================================
-# 输出整期汇总
+# 输出整期核验结果
 # ==================================================
 
 def print_issue_summary():
@@ -641,10 +727,15 @@ def print_issue_summary():
         print("\n数字期号：", issue)
         print("停止下注：", record["停止下注"])
         print("PC28开奖结果：", record["PC28开奖结果"])
+
         print("中奖名单哈希：", record["中奖名单哈希"])
         print("庄家汇总哈希：", record["庄家汇总哈希"])
+
         print("本人名单状态：", record["本人名单状态"])
         print("本人中奖类型：", record["本人中奖类型"])
+
+        print("窗口已关闭：", record["窗口已关闭"])
+        print("关联依据：", record["关联依据"])
 
         if (
             record["中奖名单哈希"]
@@ -655,17 +746,24 @@ def print_issue_summary():
                 record["中奖名单哈希"]
                 == record["庄家汇总哈希"]
             ):
+
                 print("哈希核对：一致")
+
             else:
+
                 print("哈希核对：不一致")
 
         if verified:
+
             print("整期核验：完整")
+
         else:
+
             print("整期核验：未完成")
             print("未完成原因：", problems)
 
         if record["关联异常"]:
+
             print("关联异常：", record["关联异常"])
 
     print("\n")
@@ -673,7 +771,7 @@ def print_issue_summary():
 
 
 # ==================================================
-# 历史消息读取
+# 读取历史消息
 # ==================================================
 
 async def read_history(client, entity, source):
@@ -684,14 +782,12 @@ async def read_history(client, entity, source):
         entity,
         limit=HISTORY_LIMIT
     ):
+
         messages.append(message)
 
     messages.reverse()
 
-    return [
-        (source, message)
-        for message in messages
-    ]
+    return messages
 
 
 # ==================================================
@@ -713,8 +809,9 @@ async def main():
     try:
 
         if not await client.is_user_authorized():
+
             raise RuntimeError(
-                "Telegram登录状态无效，请检查环境变量"
+                "Telegram登录状态无效，请检查环境变量。"
             )
 
         group = await client.get_entity(TARGET_GROUP)
@@ -733,11 +830,11 @@ async def main():
         )
 
         print("自动投注：关闭")
-        print("关数修改：关闭")
         print("状态文件修改：关闭")
         print("历史核对：开启")
         print("11关模拟：开启")
 
+        # 分别读取两个来源的历史消息
         group_history = await read_history(
             client,
             group,
@@ -750,21 +847,26 @@ async def main():
             "@pc28"
         )
 
-        all_history = group_history + channel_history
+        print("\n========== 群组历史识别开始 ==========")
 
-        all_history.sort(
-            key=lambda item: (
-                item[1].date or datetime.min.replace(
-                    tzinfo=timezone.utc
-                ),
-                item[1].id
+        # 先按群内自身顺序处理。
+        # 停止下注、中奖名单、庄家汇总都来自同一个群。
+        for message in group_history:
+
+            print_message(
+                "fgyl20",
+                message
             )
-        )
 
-        print("\n========== 历史消息识别开始 ==========")
+        print("\n========== PC28历史识别开始 ==========")
 
-        for source, message in all_history:
-            print_message(source, message)
+        # PC28结果按消息中的数字期号直接关联。
+        for message in channel_history:
+
+            print_message(
+                "@pc28",
+                message
+            )
 
         print("\n========== 历史识别完成 ==========")
 
@@ -772,22 +874,27 @@ async def main():
         simulate_levels()
 
         # 实时监听
-
         @client.on(events.NewMessage(chats=[group, channel]))
         async def on_new_message(event):
 
             if event.chat_id == group_id:
+
                 source = "fgyl20"
 
             elif event.chat_id == channel_id:
+
                 source = "@pc28"
 
             else:
+
                 return
 
             print("\n收到新消息")
 
-            print_message(source, event.message)
+            print_message(
+                source,
+                event.message
+            )
 
             print_issue_summary()
             simulate_levels()
@@ -798,10 +905,13 @@ async def main():
         await client.run_until_disconnected()
 
     finally:
+
         await client.disconnect()
 
 
 if __name__ == "__main__":
+
     asyncio.run(main())
+
 
 
