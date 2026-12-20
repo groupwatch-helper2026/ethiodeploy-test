@@ -9,7 +9,6 @@
 
 
 
-
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """PC28 11-level Telegram monitor. SAFE: simulated bets only; never sends bets."""
@@ -240,8 +239,34 @@ def simulated_command(level: int):
     return f"# {a}{amount} {b}{amount}"
 
 
+def close_missing_winner_windows(before_message_id: int, next_issue: Optional[int] = None):
+    """
+    A stop round's winner-list window ends when the next round's formal odds
+    notice or next numeric stop notice arrives. If no winner-title message
+    appeared in that window, the user-defined rule treats it as no winners.
+    """
+    for r in state["rounds"].values():
+        stop_id = r.get("stop_message_id")
+        if stop_id is None or stop_id >= before_message_id:
+            continue
+        if r.get("winner_message_id") is not None or r.get("verified"):
+            continue
+        # Do not close a round with the same issue's own odds notice.
+        if next_issue is not None and r.get("issue") == next_issue:
+            continue
+        r["winner_message_id"] = before_message_id
+        r["winner_text"] = ""
+        r["winner_decision"] = "absent"
+        r["winner_source"] = "no_winner_notice_before_next_round"
+        log.info(
+            "中奖名单窗口已结束，期间没有收到中奖名单；按无人中奖判输：期号=%s；停止通知ID=%s",
+            r["issue"], stop_id
+        )
+    save_state()
+
+
 def attach_winner_list(message_id: int, text: str):
-    """Attach only when exactly one unfilled stop-round can own this list."""
+    """Attach a winner announcement to the latest open stop-notice window."""
     candidates = [
         r for r in state["rounds"].values()
         if r.get("stop_message_id") is not None
@@ -250,21 +275,32 @@ def attach_winner_list(message_id: int, text: str):
         and not r.get("verified")
     ]
     if not candidates:
-        log.warning("收到中奖名单，但没有唯一待关联的停止下注期号；消息ID=%s，不关联", message_id)
+        log.warning("收到中奖名单，但没有尚未关闭的停止下注窗口；消息ID=%s，不关联", message_id)
         return
 
-    # More than one unfilled stop round means the list may have arrived late
-    # or crossed a round boundary. Never guess which issue it belongs to.
-    if len(candidates) != 1:
-        issues = sorted(r["issue"] for r in candidates)
-        pause(f"消息ID={message_id}的中奖名单存在多个候选期号{issues}，无法唯一关联")
-        return
+    # A list belongs to the most recent stop window before it, not every
+    # older unfilled stop round. Older windows are closed as no-winner rounds.
+    r = max(candidates, key=lambda item: item["stop_message_id"])
+    for older in candidates:
+        if older is r:
+            continue
+        older["winner_message_id"] = message_id
+        older["winner_text"] = ""
+        older["winner_decision"] = "absent"
+        older["winner_source"] = "superseded_by_later_stop_window"
+        log.info(
+            "较早停止下注期在下一停止窗口前没有中奖名单，按无人中奖判输：期号=%s",
+            older["issue"]
+        )
 
-    r = candidates[0]
     r["winner_message_id"] = message_id
     r["winner_text"] = text
+    r["winner_source"] = "winner_announcement"
     save_state()
-    log.info("中奖名单已暂时关联：期号=%s；停止通知ID=%s；名单ID=%s", r["issue"], r["stop_message_id"], message_id)
+    log.info(
+        "中奖名单已关联：期号=%s；停止通知ID=%s；名单ID=%s",
+        r["issue"], r["stop_message_id"], message_id
+    )
     if len(text) >= 4080:
         pause(f"第{r['issue']}期中奖名单消息可能被截断，不能判断名单是否完整")
 
@@ -272,22 +308,28 @@ def attach_winner_list(message_id: int, text: str):
 def verify_ready_rounds():
     if state["paused"]:
         return
-    # Process in ascending numeric issue order. If an earlier observed round is
-    # incomplete, do not leapfrog it and corrupt the 11-level sequence.
+
+    # Only rounds with an actual simulated odds record affect the 11-level
+    # progression. Stop/results without a simulated bet are tracked but skipped.
     rounds = sorted(state["rounds"].values(), key=lambda r: r["issue"])
     for r in rounds:
         issue = str(r["issue"])
-        if r["verified"] or issue in state["processed_issues"]:
+        if r.get("verified") or issue in state["processed_issues"]:
             continue
+        if not r.get("odds_seen") or r.get("bet_level") not in BET_LEVELS:
+            continue
+
         needed = (
-            r["odds_seen"] and r["stop_message_id"] and r["winner_message_id"]
-            and r["pc28"]
+            r.get("stop_message_id") is not None
+            and r.get("winner_message_id") is not None
+            and r.get("pc28") is not None
         )
         if not needed:
-            # Do not skip an earlier observed period to process a later one.
+            # Do not leapfrog an earlier simulated round that is still pending.
             break
-        if r["odds_message_id"] is None or r["issue"] != int(issue):
-            pause(f"第{issue}期缺少有效赔率通知或期号关联")
+
+        if r.get("odds_message_id") is None:
+            pause(f"第{issue}期缺少有效赔率通知消息ID")
             return
         if r["odds_message_id"] >= r["stop_message_id"]:
             pause(f"第{issue}期赔率通知与停止下注通知的消息顺序异常")
@@ -295,24 +337,36 @@ def verify_ready_rounds():
         if r["pc28"].get("issue") != r["issue"]:
             pause(f"第{issue}期停止下注期号与PC28数字期号不一致")
             return
-        status, own_type = own_winner_status(r["winner_text"] or "")
+
+        status = r.get("winner_decision")
+        own_type = None
+        if status not in ("present", "absent"):
+            status, own_type = own_winner_status(r.get("winner_text") or "")
+        elif status == "present":
+            status, own_type = own_winner_status(r.get("winner_text") or "")
+
         if status not in ("present", "absent"):
             pause(f"第{issue}期中奖名单内容不完整或本人中奖类型无法识别")
             return
-        bet_level = r.get("bet_level")
-        if bet_level not in BET_LEVELS:
-            pause(f"第{issue}期没有保存当时的投注关数，不能判断输赢")
-            return
+
+        bet_level = r["bet_level"]
         if status == "present":
             allowed = BET_LEVELS[bet_level][:2]
             if own_type not in allowed:
-                pause(f"第{issue}期本人中奖类型{own_type}不属于当时第{bet_level}关的两项投注，暂停核对")
+                pause(f"第{issue}期本人中奖类型{own_type}不属于当时第{bet_level}关的两项模拟投注，暂停核对")
                 return
             state["level"] = 1
-            log.info("整期核验完成：期号=%s；本人中奖类型=%s；当时第%s关命中；关数重置为第1关", issue, own_type, bet_level)
+            log.info(
+                "整期核验完成：期号=%s；本人中奖类型=%s；第%s关模拟命中；关数重置为第1关",
+                issue, own_type, bet_level
+            )
         else:
             state["level"] = 1 if bet_level == 11 else bet_level + 1
-            log.info("整期核验完成：期号=%s；完整中奖名单没有本人名字；第%s关失败，下一关=%s", issue, bet_level, state["level"])
+            log.info(
+                "整期核验完成：期号=%s；本期没有本人中奖记录/没有中奖名单公告；第%s关模拟失败，下一关=%s",
+                issue, bet_level, state["level"]
+            )
+
         r["verified"] = True
         r["decision"] = status
         state["processed_issues"].append(issue)
@@ -375,6 +429,7 @@ async def main():
 
             odds_issue = parse_odds(text)
             if odds_issue is not None:
+                close_missing_winner_windows(mid, next_issue=odds_issue)
                 r = round_for(odds_issue)
                 if not r["odds_seen"]:
                     r["odds_seen"] = True
@@ -394,7 +449,10 @@ async def main():
                 log.warning("发现疑似赔率/类型金额明细，但消息没有数字期号；不生成模拟投注、不绑定期号。消息ID=%s", mid)
 
             stop_issue = parse_stop(text)
+            if stop_issue is None and ("已经封盘" in text or "暂停投注" in text):
+                log.warning("收到不带数字期号的封盘/暂停投注通知，无法绑定具体期号；消息ID=%s", mid)
             if stop_issue is not None:
+                close_missing_winner_windows(mid, next_issue=stop_issue)
                 r = round_for(stop_issue)
                 if r["stop_message_id"] is not None and r["stop_message_id"] != mid:
                     pause(f"第{stop_issue}期出现重复停止下注通知")
@@ -452,5 +510,3 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         log.info("收到退出信号")
-
-
