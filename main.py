@@ -21,7 +21,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 10
+VERSION = 11
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -77,7 +77,7 @@ def in_closing_period(at: datetime | None = None) -> bool:
 
 def fresh_state() -> dict[str, Any]:
     return {"version": VERSION, "level": 1, "paused": False, "pause_reason": "",
-            "active_key": None, "rounds": {}, "last_bet_chat_id": 0,
+            "active_key": None, "round_sequence": 0, "rounds": {}, "last_bet_chat_id": 0,
             "last_result_chat_id": 0, "started_at": int(time.time())}
 
 
@@ -94,11 +94,18 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         old = json.loads(path.read_text("utf-8"))
         if not isinstance(old, dict) or type(old.get("level")) is not int or old["level"] not in BET_LEVELS:
             raise ValueError("状态文件结构或当前关数无效")
-        if old.get("version") != VERSION:
+        if old.get("version") == 10:
+            # v10 -> v11 is a data-preserving migration. Keep all round locks,
+            # attempts, receipts and the current level; never reset a live bet.
+            old["version"] = VERSION
+            old.setdefault("round_sequence", 0)
+            old.setdefault("active_key", None)
+            old.setdefault("rounds", {})
+        elif old.get("version") != VERSION:
             s = fresh_state()
             s["level"] = old["level"]
             s["paused"] = True
-            s["pause_reason"] = f"检测到旧版状态文件(version={old.get('version')})；已保留原关数，需核对旧期次和投注记录后再迁移"
+            s["pause_reason"] = f"检测到旧版状态文件(version={old.get('version')})；已保留原关数，需人工核对投注记录后再迁移"
             s["legacy_state"] = old
             return s
         if not isinstance(old.get("rounds"), dict):
@@ -161,19 +168,20 @@ def bind_unknown_round(state: dict[str, Any], issue: int) -> dict[str, Any]:
     return ensure_round(state, key)
 
 
-def begin_or_get_round(state: dict[str, Any], issue: int | None) -> tuple[str, dict[str, Any]]:
-    if issue is None:
-        key = state.get("active_key") or "unknown"
-        r = ensure_round(state, key)
-    else:
-        key = str(issue)
-        # A first issue-bearing message after an unidentified trigger binds that
-        # trigger to the same period, rather than creating a second bet slot.
-        if state.get("active_key") == "unknown" and "unknown" in state["rounds"]:
-            r = bind_unknown_round(state, issue)
-        else:
-            r = ensure_round(state, key)
-        state["active_key"] = key
+def begin_or_get_round(state: dict[str, Any], issue: int | None = None) -> tuple[str, dict[str, Any]]:
+    """Use local round identity; don't mistake receipt numbers for round IDs."""
+    key = state.get("active_key")
+    if key and key in state["rounds"]:
+        current = state["rounds"][key]
+        if current.get("stop_message_id") is None and current.get("bet_status") != "settled":
+            return key, current
+    seq = int(state.get("round_sequence", 0)) + 1
+    state["round_sequence"] = seq
+    key = f"round_{seq}"
+    r = make_round(issue if issue is not None else key, state["level"])
+    r["local_round_key"] = key
+    state["rounds"][key] = r
+    state["active_key"] = key
     return key, r
 
 
@@ -198,6 +206,8 @@ def settle_round(state: dict[str, Any], key: str) -> str:
     else:
         state["level"] = 1 if level == 11 else level + 1
     r["verified"] = True; r["bet_status"] = "settled"; r["decision"] = status
+    if state.get("active_key") == key:
+        state["active_key"] = None
     return status
 
 
@@ -235,8 +245,8 @@ class Engine:
             return "paused"
         if sender_id == my_id or USER_NAME in text or not any(w in text for w in SUCCESS_WORDS):
             return "ignored"
-        issue = parse_issue(text)
-        key, r = begin_or_get_round(self.s, issue)
+        # Issue-like digits in a receipt are not trusted as the round identity.
+        key, r = begin_or_get_round(self.s, None)
         # Do not start a different period while a prior successful bet still
         # awaits its stop notice + winner list; the next level is not known yet.
         for old_key, old_round in self.s["rounds"].items():
@@ -289,24 +299,39 @@ class Engine:
         return "failed_retryable"
 
     def attach_stop(self, issue: int, message_id: int) -> str:
-        key, r = begin_or_get_round(self.s, issue)
-        if r.get("stop_message_id") is not None:
-            return "duplicate_stop"
+        # A stop notice closes the active locally tracked bet; never create an
+        # unrelated empty round keyed only by the notice's issue number.
+        candidates = [(k, r) for k, r in self.s["rounds"].items()
+                      if r.get("bet_status") == "confirmed"
+                      and r.get("stop_message_id") is None and not r.get("verified")]
+        if not candidates:
+            active = self.s.get("active_key")
+            if active and active in self.s["rounds"]:
+                r = self.s["rounds"][active]
+                if r.get("bet_status") in ("sending", "sent", "send_uncertain") and r.get("stop_message_id") is None:
+                    candidates.append((active, r))
+        if len(candidates) != 1:
+            return "unmatched_stop"
+        key, r = candidates[0]
         r["stop_message_id"] = message_id
+        r["stop_issue"] = issue
         return key
 
     def attach_winner(self, message_id: int, text: str) -> str | None:
-        announced_issue = parse_issue(text)
+        # Settlement is name-only. Require one unique confirmed bet with a
+        # preceding stop notice; ignore names/types of all other participants.
         candidates = [(k, r) for k, r in self.s["rounds"].items()
-                      if r.get("stop_message_id") is not None
+                      if r.get("bet_status") == "confirmed"
+                      and r.get("stop_message_id") is not None
                       and int(r["stop_message_id"]) < message_id
-                      and r.get("winner_message_id") is None and not r.get("verified")
-                      and (announced_issue is None or str(r.get("issue")) == str(announced_issue))]
-        if not candidates:
+                      and r.get("winner_message_id") is None and not r.get("verified")]
+        if len(candidates) != 1:
             return None
-        key, r = max(candidates, key=lambda item: int(item[1]["stop_message_id"]))
-        r["winner_message_id"] = message_id; r["winner_text"] = text
+        key, r = candidates[0]
+        r["winner_message_id"] = message_id
+        r["winner_text"] = text
         return key
+
 
 
 async def run_worker() -> None:
@@ -370,29 +395,20 @@ async def run_worker() -> None:
 
             stop_issue = parse_stop(text)
             if stop_issue is not None:
-                try:
-                    key = eng.attach_stop(stop_issue, mid)
-                except ValueError as exc:
-                    state["paused"] = True; state["pause_reason"] = str(exc)
-                    save_state(state); log.error("暂停：%s", exc); return
-                save_state(state); log.info("第%s期停止下注通知已记录", stop_issue)
-                r = state["rounds"][key]
-                if r.get("winner_message_id"):
-                    decision = settle_round(state, key); save_state(state)
-                    if decision in ("present", "absent"):
-                        log.info("第%s期结算完成：%s；当前第%s关", stop_issue, decision, state["level"])
+                key = eng.attach_stop(stop_issue, mid)
+                save_state(state)
+                if key == "unmatched_stop":
+                    log.warning("收到第%s期停止下注通知，但找不到唯一的本人已成功投注期次；不擅自关联", stop_issue)
+                else:
+                    log.info("第%s期停止下注通知已关联到本人已成功投注期次", stop_issue)
+                    r = state["rounds"][key]
+                    if r.get("winner_message_id"):
+                        decision = settle_round(state, key); save_state(state)
+                        if decision in ("present", "absent"):
+                            log.info("第%s期结算完成：%s；当前第%s关", stop_issue, decision, state["level"])
 
             if WINNER_TITLE in text:
-                key = eng.attach_winner(mid, text)
-                if key is None:
-                    log.warning("收到中奖名单，但没有可唯一关联的停止下注期次；不擅自判输")
-                else:
-                    decision = settle_round(state, key)
-                    save_state(state)
-                    if decision in ("present", "absent"):
-                        log.info("第%s期名单结算：%s；当前第%s关", state["rounds"][key]["issue"], decision, state["level"])
-                    elif decision == "paused":
-                        log.error("名单可能不完整，已暂停")
+                await process_winner_list(mid, text, "投注群")
                 return
 
             # Explicit issue announcements establish the period boundary, but are
@@ -431,12 +447,32 @@ async def run_worker() -> None:
                 if result not in ("ignored", "locked"):
                     log.info("他人成功回执处理结果：%s", result)
 
+    async def process_winner_list(mid: int, text: str, source: str) -> None:
+        eng = Engine(state)
+        key = eng.attach_winner(mid, text)
+        if key is None:
+            log.warning("%s收到中奖名单，但没有唯一一笔已成功且已停止的投注可关联；不擅自判输", source)
+            save_state(state)
+            return
+        decision = settle_round(state, key)
+        save_state(state)
+        r = state["rounds"][key]
+        if decision in ("present", "absent"):
+            log.info("第%s期中奖名单结算：%s；当前第%s关", r.get("stop_issue", r.get("issue")), decision, state["level"])
+        elif decision == "paused":
+            log.error("中奖名单无法确认完整，已暂停")
+
     async def on_result(event):
         async with lock:
-            mid = int(event.message.id or 0)
+            msg = event.message
+            mid = int(msg.id or 0)
+            text = msg.message or ""
             state["last_result_chat_id"] = max(int(state.get("last_result_chat_id", 0)), mid)
-            save_state(state)
-            log.info("收到结果频道消息ID=%s；按规则仅以投注群中奖名单姓名结算", mid)
+            if WINNER_TITLE in text:
+                await process_winner_list(mid, text, "结果频道")
+            else:
+                save_state(state)
+                log.info("收到结果频道消息ID=%s", mid)
 
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
