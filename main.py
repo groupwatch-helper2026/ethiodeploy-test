@@ -38,7 +38,7 @@ BET_LEVELS = {
     6: ("大双", "小单", 8867),
     7: ("大单", "小双", 14180),
     8: ("大双", "小单", 35823),
-    9: ("大单", "小双", 57286),
+    9: ("大双", "小单", 57286),
     10: ("大双", "小单", 144722),
     11: ("大单", "小双", 231431),
 }
@@ -454,7 +454,22 @@ class Engine:
     def attach_stop(
         self, issue: int, message_id: int, stop_ts: float
     ) -> str:
-        candidates = []
+        """Attach a stop notice only to the round active in its time window.
+
+        Exact issue matches take priority. For provisional rounds, the previous
+        stop notice is a hard lower boundary. If more than one round still fits,
+        do not guess.
+        """
+        previous_stops = [
+            float(r["stop_ts"])
+            for r in self.s["rounds"].values()
+            if r.get("stop_ts") is not None
+            and float(r["stop_ts"]) < stop_ts
+        ]
+        previous_stop = max(previous_stops, default=float("-inf"))
+
+        exact = []
+        provisional = []
         for key, r in self.s["rounds"].items():
             if (
                 r.get("bet_status") in ({"confirmed"} | OUTSTANDING)
@@ -462,16 +477,23 @@ class Engine:
                 and not r.get("verified")
             ):
                 known_issue = r.get("issue")
-                issue_matches = known_issue is not None and str(known_issue) == str(issue)
-                provisional_match = bool(r.get("issue_provisional")) and any(
-                    a.get("trigger_ts") is not None
-                    and float(a["trigger_ts"]) <= stop_ts
+                if known_issue is not None and str(known_issue) == str(issue):
+                    exact.append((key, r))
+                    continue
+                if not r.get("issue_provisional"):
+                    continue
+                trigger_times = [
+                    float(a["trigger_ts"])
                     for a in r.get("attempts", [])
-                )
-                if issue_matches or provisional_match:
-                    candidates.append((key, r))
+                    if a.get("trigger_ts") is not None
+                ]
+                if trigger_times and previous_stop < max(trigger_times) <= stop_ts:
+                    provisional.append((key, r))
+
+        candidates = exact if exact else provisional
         if len(candidates) != 1:
             return "unmatched_stop"
+
         key, r = candidates[0]
         if r.get("issue") is None or r.get("issue_provisional"):
             r["issue"] = issue
@@ -487,37 +509,42 @@ class Engine:
         self, message_id: int, text: str, winner_ts: float,
         issue: int | None = None,
     ) -> str | None:
-        # Re-parse the complete body. This also neutralizes a stale pending
-        # record created by V13 with the false numeric prefix of a hash ID.
+        """Associate a winner list with the unique stop-to-next-stop window."""
         issue = parse_issue(text)
         candidates = []
         for key, r in self.s["rounds"].items():
+            stop_ts = r.get("stop_ts")
             if (
-                r.get("bet_status") == "confirmed"
-                and r.get("stop_ts") is not None
-                and r.get("winner_message_id") is None
-                and not r.get("verified")
-                and winner_ts >= float(r["stop_ts"])
+                r.get("bet_status") != "confirmed"
+                or stop_ts is None
+                or r.get("winner_message_id") is not None
+                or r.get("verified")
+                or winner_ts < float(stop_ts)
             ):
-                if issue is None or str(r.get("stop_issue", r.get("issue"))) == str(issue):
-                    candidates.append((key, r))
-        if not candidates:
+                continue
+            if issue is not None and str(
+                r.get("stop_issue", r.get("issue"))
+            ) != str(issue):
+                continue
+
+            later_stops = [
+                float(other["stop_ts"])
+                for other in self.s["rounds"].values()
+                if other.get("stop_ts") is not None
+                and float(other["stop_ts"]) > float(stop_ts)
+            ]
+            next_stop = min(later_stops, default=float("inf"))
+            if winner_ts < next_stop:
+                candidates.append((key, r))
+
+        if len(candidates) != 1:
             return None
-        if len(candidates) > 1:
-            # A winner-list issue may be a 32-char hash, not the numeric stop
-            # issue. In that case use strict FIFO by stop timestamp. The list
-            # must be newer than the oldest stop; duplicate lists are filtered
-            # before this function is called. Never use hash prefixes as issue IDs.
-            if issue is not None:
-                return None
-            candidates.sort(key=lambda item: (float(item[1]["stop_ts"]), item[0]))
-            key, r = candidates[0]
-        else:
-            key, r = candidates[0]
+        key, r = candidates[0]
         r["winner_message_id"] = message_id
         r["winner_text"] = text
         r["winner_ts"] = winner_ts
         return key
+
 
 
 async def run_worker() -> None:
@@ -573,14 +600,24 @@ async def run_worker() -> None:
     )
 
     async def retry_pending_winners() -> None:
+        """Retry buffered lists without losing an already attached round."""
         pending = list(state.get("pending_winner_lists", []))
         for item in pending:
-            key = Engine(state).attach_winner(
-                int(item["message_id"]), item["text"],
-                float(item["timestamp"]), item.get("issue"),
-            )
-            if key is None:
-                continue
+            key = item.get("round_key")
+            if key is not None:
+                if key not in state["rounds"]:
+                    log.error("暂存名单指向不存在的投注记录，保留待核对")
+                    continue
+            else:
+                key = Engine(state).attach_winner(
+                    int(item["message_id"]), item["text"],
+                    float(item["timestamp"]), item.get("issue"),
+                )
+                if key is None:
+                    continue
+                item["round_key"] = key
+                save_state(state)
+
             decision = settle_round(state, key)
             if decision in ("present", "absent"):
                 r = state["rounds"][key]
@@ -597,39 +634,45 @@ async def run_worker() -> None:
     async def process_winner_list(
         mid: int, text: str, source: str, winner_ts: float
     ) -> None:
-        fingerprint = winner_fingerprint(text)
-        seen = state.setdefault("winner_fingerprints", [])
-        if fingerprint in seen:
-            log.info("重复收到同一份中奖名单（%s），忽略，不重复推进关数", source)
-            save_state(state)
+        # Use Telegram message identity, not body hash: two different rounds
+        # can legitimately have identical winner-list text.
+        existing = next((
+            x for x in state.get("pending_winner_lists", [])
+            if x.get("source") == source
+            and int(x.get("message_id", -1)) == mid
+        ), None)
+        if existing is not None:
+            await retry_pending_winners()
             return
+
         issue = parse_issue(text)
         key = Engine(state).attach_winner(mid, text, winner_ts, issue)
         if key is None:
-            existing = [
-                x for x in state.get("pending_winner_lists", [])
-                if x.get("source") == source and int(x.get("message_id", -1)) == mid
-            ]
-            if not existing:
-                state.setdefault("pending_winner_lists", []).append({
-                    "message_id": mid,
-                    "text": text,
-                    "source": source,
-                    "timestamp": winner_ts,
-                    "issue": issue,
-                })
+            state.setdefault("pending_winner_lists", []).append({
+                "message_id": mid,
+                "text": text,
+                "source": source,
+                "timestamp": winner_ts,
+                "issue": issue,
+                "round_key": None,
+            })
             log.warning(
-                "%s收到中奖名单，暂时无法关联；已暂存，暂不判输、不推进关数",
+                "%s收到中奖名单，暂时无法唯一关联；已暂存，暂不判输、不推进关数",
                 source,
             )
-            seen.append(fingerprint)
-            del seen[:-200]
             save_state(state)
             return
 
-        seen.append(fingerprint)
-        del seen[:-200]
         decision = settle_round(state, key)
+        if decision == "waiting":
+            state.setdefault("pending_winner_lists", []).append({
+                "message_id": mid,
+                "text": text,
+                "source": source,
+                "timestamp": winner_ts,
+                "issue": issue,
+                "round_key": key,
+            })
         save_state(state)
         r = state["rounds"][key]
         if decision in ("present", "absent"):
@@ -639,6 +682,11 @@ async def run_worker() -> None:
             )
         elif decision == "paused":
             log.error("中奖名单无法确认完整，已暂停")
+        elif decision == "waiting":
+            log.warning(
+                "中奖名单已关联到%s，但投注尚未确认成功；名单已暂存等待本人回执",
+                key,
+            )
 
     async def on_bet(event):
         async with lock:
@@ -758,7 +806,7 @@ async def run_worker() -> None:
 
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
-    log.info("V16监听启动：中奖名单去重；哈希期号FIFO关联；他人成功回执触发；本人成功锁定；本人明确失败才可重试")
+    log.info("V16修复版监听启动：停止通知按时间窗口唯一关联；中奖名单按停止通知窗口关联；未关联名单持续暂存；本人成功锁定；本人明确失败才可重试")
     try:
         await client.run_until_disconnected()
     finally:
