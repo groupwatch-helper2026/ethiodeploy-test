@@ -38,7 +38,7 @@ BET_LEVELS = {
     6: ("大双", "小单", 8867),
     7: ("大单", "小双", 14180),
     8: ("大双", "小单", 35823),
-    9: ("大双", "小单", 57286),
+    9: ("大单", "小双", 57286),
     10: ("大双", "小单", 144722),
     11: ("大单", "小双", 231431),
 }
@@ -309,26 +309,50 @@ def settle_round(state: dict[str, Any], key: str) -> str:
         return "waiting"
     if float(r["winner_ts"]) < float(r["stop_ts"]):
         return "waiting"
+
     status = own_winner_status(r.get("winner_text"))
     if status == "uncertain":
         state["paused"] = True
         state["pause_reason"] = f"第{r.get('stop_issue', r.get('issue'))}期中奖名单可能被截断，暂停结算"
+        log.error("结算保护：中奖名单可能截断，投注记录=%s，保持第%s关", key, state.get("level"))
         return "paused"
     if status not in ("present", "absent"):
         return "waiting"
+
     level = r.get("bet_level")
     if type(level) is not int or level not in BET_LEVELS:
         state["paused"] = True
         state["pause_reason"] = f"第{r.get('issue')}期缺少有效下注关数"
+        log.error("结算保护：投注记录=%s的关数无效，暂停", key)
         return "paused"
 
-    state["level"] = 1 if status == "present" or level == 11 else level + 1
+    # Fail closed: an old/mis-associated round must never reset or advance
+    # a different currently active progression level.
+    current_level = state.get("level")
+    if level != current_level:
+        state["paused"] = True
+        state["pause_reason"] = (
+            f"关数不一致：投注记录={key}，投注时第{level}关，"
+            f"当前状态第{current_level}关；为防止错误重置/推进，暂停结算"
+        )
+        log.error(
+            "结算保护触发：记录=%s，投注关数=%s，当前关数=%s，名单判断=%s；不改变关数",
+            key, level, current_level, status,
+        )
+        return "paused"
+
+    next_level = 1 if status == "present" or level == 11 else level + 1
+    state["level"] = next_level
     r["verified"] = True
     r["bet_status"] = "settled"
     r["decision"] = status
     r["settled_at"] = time.time()
     if state.get("active_key") == key:
         state["active_key"] = None
+    log.info(
+        "结算完成：记录=%s，投注第%s关，名单判断=%s，关数变化为第%s关",
+        key, level, status, next_level,
+    )
     return status
 
 
