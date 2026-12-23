@@ -773,6 +773,12 @@ async def run_worker() -> None:
                 save_state(state)
                 return
 
+            # Before applying the previous-round protection, retry already
+            # buffered winner lists using the existing strict stop-window
+            # correlation. A complete, uniquely matched list can therefore
+            # settle the prior confirmed wager; an absent/ambiguous list keeps
+            # the original protection hold unchanged.
+            await retry_pending_winners()
             result, key = eng.other_success(
                 mid, text, sender_id, my_id,
                 now=getattr(msg, "date", None), trigger_ts=msg_ts,
