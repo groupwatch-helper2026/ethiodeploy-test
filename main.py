@@ -305,9 +305,14 @@ def settle_round(state: dict[str, Any], key: str) -> str:
     r = state["rounds"][key]
     if r.get("bet_status") != "confirmed":
         return "not_ready"
-    if r.get("stop_ts") is None or r.get("winner_ts") is None:
+    # A complete winner list can settle the sole confirmed, unresolved wager
+    # even when the separate stop notice could not be correlated. The caller
+    # only attaches a list when exactly one eligible confirmed round exists.
+    if r.get("winner_ts") is None:
         return "waiting"
-    if float(r["winner_ts"]) < float(r["stop_ts"]):
+    attempts = r.get("attempts", [])
+    trigger_ts = attempts[-1].get("trigger_ts") if attempts else None
+    if trigger_ts is not None and float(r["winner_ts"]) < float(trigger_ts):
         return "waiting"
 
     status = own_winner_status(r.get("winner_text"))
@@ -533,33 +538,26 @@ class Engine:
         self, message_id: int, text: str, winner_ts: float,
         issue: int | None = None,
     ) -> str | None:
-        """Associate a winner list with the unique stop-to-next-stop window."""
-        issue = parse_issue(text)
+        """Attach a winner list to the sole confirmed, unresolved own wager.
+
+        Stop-notice/issue correlation is deliberately not required here: a
+        complete name-list is the settlement authority, and this worker has at
+        most one possible unsettled own wager under the user's operating rule.
+        Refuse attachment if zero or multiple eligible rounds exist.
+        """
         candidates = []
         for key, r in self.s["rounds"].items():
-            stop_ts = r.get("stop_ts")
             if (
                 r.get("bet_status") != "confirmed"
-                or stop_ts is None
-                or r.get("winner_message_id") is not None
                 or r.get("verified")
-                or winner_ts < float(stop_ts)
+                or r.get("winner_message_id") is not None
             ):
                 continue
-            if issue is not None and str(
-                r.get("stop_issue", r.get("issue"))
-            ) != str(issue):
+            attempts = r.get("attempts", [])
+            trigger_ts = attempts[-1].get("trigger_ts") if attempts else None
+            if trigger_ts is not None and winner_ts < float(trigger_ts):
                 continue
-
-            later_stops = [
-                float(other["stop_ts"])
-                for other in self.s["rounds"].values()
-                if other.get("stop_ts") is not None
-                and float(other["stop_ts"]) > float(stop_ts)
-            ]
-            next_stop = min(later_stops, default=float("inf"))
-            if winner_ts < next_stop:
-                candidates.append((key, r))
+            candidates.append((key, r))
 
         if len(candidates) != 1:
             return None
@@ -567,8 +565,11 @@ class Engine:
         r["winner_message_id"] = message_id
         r["winner_text"] = text
         r["winner_ts"] = winner_ts
+        # Keep the issue as diagnostic metadata only; it is not a prerequisite
+        # for name-only settlement.
+        if issue is not None and r.get("stop_issue") is None:
+            r["winner_issue"] = issue
         return key
-
 
 
 async def run_worker() -> None:
@@ -773,11 +774,8 @@ async def run_worker() -> None:
                 save_state(state)
                 return
 
-            # Before applying the previous-round protection, retry already
-            # buffered winner lists using the existing strict stop-window
-            # correlation. A complete, uniquely matched list can therefore
-            # settle the prior confirmed wager; an absent/ambiguous list keeps
-            # the original protection hold unchanged.
+            # Before applying the previous-round protection, retry buffered
+            # complete winner lists against the sole confirmed unresolved wager.
             await retry_pending_winners()
             result, key = eng.other_success(
                 mid, text, sender_id, my_id,
@@ -836,7 +834,7 @@ async def run_worker() -> None:
 
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
-    log.info("V16修复版监听启动：停止通知按时间窗口唯一关联；中奖名单按停止通知窗口关联；未关联名单持续暂存；本人成功锁定；本人明确失败才可重试")
+    log.info("V16修复版监听启动：完整中奖名单按唯一未结算本人成功投注结算；停止通知不再是名单结算前提；本人成功锁定；本人明确失败才可重试")
     try:
         await client.run_until_disconnected()
     finally:
