@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PC28 Telegram follow-betting worker. Version 15.
+"""PC28 Telegram follow-betting worker. Version 17.
 
 Conservative correlation using Telegram event timestamps (not cross-chat message
 IDs), durable send locks, buffered winner lists, and name-only settlement.
@@ -21,13 +21,25 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 16
+VERSION = 17
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
 USER_NAME = os.getenv("USER_NAME", "❄️❄️雪雪爆款")
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 AUTO_BET_ENABLED = os.getenv("AUTO_BET_ENABLED", "false").strip().lower() == "true"
+DAILY_REPORT_HOUR = 20
+DAILY_REPORT_MINUTE = 0
+FIXED_BET_COMMAND = (
+    "8/496 9/606 10/696 11/758 12/821 13/834 "
+    "14/833 15/821 16/758 17/695 18/606 20/404"
+)
+BET_TOTAL = 8328
+PAYOUT_MULTIPLIERS = {
+    8: 22.0, 9: 18.0, 10: 15.7, 11: 14.4, 12: 13.3,
+    13: 13.1, 14: 13.1, 15: 13.3, 16: 14.4, 17: 15.7,
+    18: 18.0, 20: 27.0,
+}
 
 BET_LEVELS = {
     1: ("大单", "小双", 215),
@@ -105,8 +117,23 @@ def is_issue_announcement(text: str | None) -> bool:
 
 
 def command_for(level: int) -> str:
-    a, b, amount = BET_LEVELS[level]
-    return f"{a}{amount}{b}{amount}"
+    # level保留给原状态机兼容；每次投注固定发送米奇数字指令。
+    return FIXED_BET_COMMAND
+
+def parse_result_sum(text: str | None) -> int | None:
+    """只从明确标注和值的开奖结果文本提取，避免误读期号/其他数字。"""
+    t = text or ""
+    patterns = (
+        r"(?:和值|总和|合值)\s*[:：=]?\s*(\d{1,2})(?!\d)",
+        r"(?:开奖结果|开出号码)[^\n]{0,50}?(?:和值|总和)\s*[:：=]?\s*(\d{1,2})(?!\d)",
+    )
+    for pattern in patterns:
+        m = re.search(pattern, t)
+        if m:
+            value = int(m.group(1))
+            if 0 <= value <= 27:
+                return value
+    return None
 
 
 def in_closing_period(at: datetime | None = None) -> bool:
@@ -128,6 +155,7 @@ def fresh_state() -> dict[str, Any]:
         "last_bet_chat_id": 0,
         "last_result_chat_id": 0,
         "started_at": int(time.time()),
+        "daily_report_date": None,
     }
 
 
@@ -146,6 +174,7 @@ def make_round(issue: int | str | None, level: int) -> dict[str, Any]:
         "winner_ts": None,
         "verified": False,
         "closing_skipped": False,
+        "result_sum": None,
     }
 
 
@@ -163,7 +192,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
 
         version = old.get("version")
         migration_needs_review = False
-        if version in (10, 11, 12, 13, 14, 15):
+        if version in (10, 11, 12, 13, 14, 15, 16):
             old["version"] = VERSION
             old.setdefault("round_sequence", 0)
             old.setdefault("active_key", None)
@@ -210,6 +239,8 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         s = fresh_state()
         s.update(old)
         for key, r in s["rounds"].items():
+            if isinstance(r, dict):
+                r.setdefault("result_sum", None)
             if not isinstance(r, dict) or r.get("bet_status") not in {
                 "not_sent", "sending", "sent", "send_uncertain",
                 "failed_retryable", "confirmed", "settled",
@@ -598,6 +629,72 @@ async def run_worker() -> None:
     my_id = int(me.id)
     lock = asyncio.Lock()
 
+    async def send_daily_report_if_due() -> None:
+        now = datetime.now(TZ)
+        day = now.date().isoformat()
+        if (now.hour, now.minute) < (DAILY_REPORT_HOUR, DAILY_REPORT_MINUTE):
+            return
+        if state.get("daily_report_date") == day:
+            return
+
+        settled = []
+        unsettled_today = 0
+        for r in state.get("rounds", {}).values():
+            attempts = r.get("attempts", [])
+            if not attempts:
+                continue
+            trigger_ts = attempts[-1].get("trigger_ts")
+            trigger_day = datetime.fromtimestamp(float(trigger_ts), TZ).date().isoformat() if trigger_ts else None
+            if trigger_day != day:
+                continue
+            if r.get("bet_status") == "settled":
+                settled.append(r)
+            else:
+                unsettled_today += 1
+
+        wins = [r for r in settled if r.get("decision") == "present"]
+        losses = [r for r in settled if r.get("decision") == "absent"]
+        total_bet = len(settled) * BET_TOTAL
+        total_return = 0.0
+        unknown_win = []
+        for r in wins:
+            value = r.get("result_sum")
+            if value not in PAYOUT_MULTIPLIERS:
+                unknown_win.append(r)
+            else:
+                # 每期只计算一项和值命中；返还=该和值投注额×含本金倍率。
+                stake = int(re.search(rf"(?<!\d){value}/(\d+)", FIXED_BET_COMMAND).group(1))
+                total_return += stake * PAYOUT_MULTIPLIERS[value]
+
+        if unknown_win:
+            net_line = f"今日净盈亏：暂无法精确计算（{len(unknown_win)}笔中奖缺少可识别的和值）"
+        else:
+            net = total_return - total_bet
+            net_line = f"今日净{'盈利' if net >= 0 else '亏损'}：{abs(net):,.2f} 元"
+
+        report = (
+            f"📊 每日投注盈亏报告\n日期：{day}\n"
+            f"已结算投注：{len(settled)} 次\n"
+            f"中奖：{len(wins)} 次；未中奖：{len(losses)} 次\n"
+            f"已结算投注总额：{total_bet:,.2f} 元\n"
+            f"中奖返还：{'待核对' if unknown_win else f'{total_return:,.2f} 元'}\n"
+            f"{net_line}\n"
+            f"尚未结算：{unsettled_today} 笔（不计入盈亏）"
+        )
+        await client.send_message(my_id, report)
+        state["daily_report_date"] = day
+        save_state(state)
+        log.info("每日盈亏报告已发送：%s", day)
+
+    async def daily_report_loop() -> None:
+        while True:
+            try:
+                async with lock:
+                    await send_daily_report_if_due()
+            except Exception:
+                log.exception("每日盈亏报告发送失败；稍后重试")
+            await asyncio.sleep(20)
+
     async def latest_id(entity) -> int:
         msgs = await client.get_messages(entity, limit=1)
         return int(msgs[0].id) if msgs else 0
@@ -827,18 +924,30 @@ async def run_worker() -> None:
             state["last_result_chat_id"] = max(
                 int(state.get("last_result_chat_id", 0)), mid
             )
+            result_sum = parse_result_sum(text)
+            issue = parse_issue(text)
+            if result_sum is not None:
+                matched = 0
+                for r in state.get("rounds", {}).values():
+                    if issue is not None and str(r.get("issue")) == str(issue):
+                        r["result_sum"] = result_sum
+                        matched += 1
+                log.info("识别开奖结果和值=%s；匹配投注记录=%s", result_sum, matched)
             if WINNER_TITLE in text:
                 await process_winner_list(mid, text, "结果频道", msg_ts)
             else:
                 save_state(state)
                 log.info("收到结果频道消息ID=%s", mid)
 
+    report_task = asyncio.create_task(daily_report_loop())
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
     log.info("V16修复版监听启动：完整中奖名单按唯一未结算本人成功投注结算；停止通知不作为名单结算前提；本人成功锁定；本人明确失败才可重试")
     try:
         await client.run_until_disconnected()
     finally:
+        report_task.cancel()
+        await asyncio.gather(report_task, return_exceptions=True)
         await client.disconnect()
 
 
