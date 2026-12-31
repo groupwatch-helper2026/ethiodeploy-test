@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PC28 Telegram follow-betting worker. Version 17.
+"""PC28 Telegram follow-betting worker. Version 18.
 
 Conservative correlation using Telegram event timestamps (not cross-chat message
 IDs), durable send locks, buffered winner lists, and name-only settlement.
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 17
+VERSION = 18
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -30,30 +30,37 @@ STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
 AUTO_BET_ENABLED = os.getenv("AUTO_BET_ENABLED", "false").strip().lower() == "true"
 DAILY_REPORT_HOUR = 20
 DAILY_REPORT_MINUTE = 0
-FIXED_BET_COMMAND = (
-    "8/496 9/606 10/696 11/758 12/821 13/834 "
-    "14/833 15/821 16/758 17/695 18/606 20/404"
-)
-BET_TOTAL = 8328
 PAYOUT_MULTIPLIERS = {
     8: 22.0, 9: 18.0, 10: 15.7, 11: 14.4, 12: 13.3,
     13: 13.1, 14: 13.1, 15: 13.3, 16: 14.4, 17: 15.7,
     18: 18.0, 20: 27.0,
 }
 
-BET_LEVELS = {
-    1: ("大单", "小双", 215),
-    2: ("大双", "小单", 543),
-    3: ("大单", "小双", 869),
-    4: ("大双", "小单", 2195),
-    5: ("大单", "小双", 3510),
-    6: ("大双", "小单", 8867),
-    7: ("大单", "小双", 14180),
-    8: ("大双", "小单", 35823),
-    9: ("大单", "小双", 57286),
-    10: ("大双", "小单", 144722),
-    11: ("大单", "小双", 231431),
+# 三关固定和值投注金额；每关按累计净利润目标反算，金额取整后
+# 各和值的实际净利润会有少量差异（不会低于目标）。
+BET_STAKES = {
+    1: {8: 744, 9: 909, 10: 1042, 11: 1136, 12: 1230, 13: 1249,
+        14: 1249, 15: 1230, 16: 1136, 17: 1042, 18: 909, 20: 606},
+    2: {8: 3880, 9: 4742, 10: 5437, 11: 5928, 12: 6418, 13: 6516,
+        14: 6516, 15: 6418, 16: 5928, 17: 5437, 18: 4742, 20: 3162},
+    3: {8: 17110, 9: 20912, 10: 23976, 11: 26140, 12: 28302, 13: 28734,
+        14: 28734, 15: 28302, 16: 26140, 17: 23976, 18: 20912, 20: 13942},
 }
+LEVEL_TARGET_PROFIT = {1: 3875, 2: 7750, 3: 11625}
+BET_TOTALS = {level: sum(stakes.values()) for level, stakes in BET_STAKES.items()}
+BET_LEVELS = {1: ("和值投注", "和值投注", BET_TOTALS[1]),
+              2: ("和值投注", "和值投注", BET_TOTALS[2]),
+              3: ("和值投注", "和值投注", BET_TOTALS[3])}
+
+
+def command_for(level: int) -> str:
+    if level not in BET_STAKES:
+        raise ValueError(f"无效投注关数：{level}")
+    return " ".join(f"{value}/{BET_STAKES[level][value]}" for value in BET_STAKES[level])
+
+
+def stake_for(level: int) -> int:
+    return BET_TOTALS[level]
 
 SUCCESS_WORDS = ("下注成功", "投注成功")
 FAILURE_WORDS = ("下注失败", "投注失败", "余额不足", "余额不够",
@@ -116,9 +123,6 @@ def is_issue_announcement(text: str | None) -> bool:
     )
 
 
-def command_for(level: int) -> str:
-    # level保留给原状态机兼容；每次投注固定发送米奇数字指令。
-    return FIXED_BET_COMMAND
 
 def parse_result_sum(text: str | None) -> int | None:
     """只从明确标注和值的开奖结果文本提取，避免误读期号/其他数字。"""
@@ -183,12 +187,17 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         return fresh_state()
     try:
         old = json.loads(path.read_text("utf-8"))
-        if (
-            not isinstance(old, dict)
-            or type(old.get("level")) is not int
-            or old["level"] not in BET_LEVELS
-        ):
+        if not isinstance(old, dict) or type(old.get("level")) is not int:
             raise ValueError("状态文件结构或当前关数无效")
+        if old["level"] not in (1, 2, 3):
+            s = fresh_state()
+            s["paused"] = True
+            s["pause_reason"] = (
+                f"旧状态当前为第{old['level']}关，与新版三关方案不兼容；"
+                "已保留旧状态供人工核对，未自动改成第一关"
+            )
+            s["legacy_state"] = old
+            return s
 
         version = old.get("version")
         migration_needs_review = False
@@ -219,6 +228,24 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
                     "旧版状态含有尚未结算且没有可靠时间戳的投注记录；已保留记录并暂停，"
                     "需先核对该笔投注所属期号，不能自动猜测"
                 )
+        elif version == 17:
+            # V17 used a different 11-step betting plan. Preserve settled history,
+            # but pause if there is any active/unsettled record or a legacy level > 3.
+            old["version"] = VERSION
+            old.setdefault("rounds", {})
+            old.setdefault("pending_winner_lists", [])
+            old.setdefault("winner_fingerprints", [])
+            unsafe = old.get("level") not in (1, 2, 3)
+            for rr in old.get("rounds", {}).values():
+                if isinstance(rr, dict):
+                    if rr.get("bet_status") not in ("settled", "not_sent"):
+                        unsafe = True
+                    # Old V17 used a different fixed-stake command. Keep its
+                    # settled history but exclude it from new-plan accounting.
+                    rr["legacy_bet_plan"] = True
+            if unsafe:
+                old["paused"] = True
+                old["pause_reason"] = "V17旧11关状态含有关数不兼容或未结算投注；记录已保留，请先人工核对后再启用"
         elif version != VERSION:
             s = fresh_state()
             s["level"] = old["level"]
@@ -263,7 +290,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         # If JSON was readable and the prior level is valid, preserve it even
         # when another field is malformed. Never silently reset progression.
         try:
-            if isinstance(old, dict) and type(old.get("level")) is int and old["level"] in BET_LEVELS:
+            if isinstance(old, dict) and type(old.get("level")) is int and old["level"] in (1, 2, 3):
                 s["level"] = old["level"]
         except Exception:
             pass
@@ -378,7 +405,7 @@ def settle_round(state: dict[str, Any], key: str) -> str:
         )
         return "paused"
 
-    next_level = 1 if status == "present" or level == 11 else level + 1
+    next_level = 1 if status == "present" or level == 3 else level + 1
     state["level"] = next_level
     r["verified"] = True
     r["bet_status"] = "settled"
@@ -640,6 +667,8 @@ async def run_worker() -> None:
         settled = []
         unsettled_today = 0
         for r in state.get("rounds", {}).values():
+            if r.get("legacy_bet_plan"):
+                continue
             attempts = r.get("attempts", [])
             if not attempts:
                 continue
@@ -654,7 +683,7 @@ async def run_worker() -> None:
 
         wins = [r for r in settled if r.get("decision") == "present"]
         losses = [r for r in settled if r.get("decision") == "absent"]
-        total_bet = len(settled) * BET_TOTAL
+        total_bet = sum(stake_for(int(r.get("bet_level", 1))) for r in settled)
         total_return = 0.0
         unknown_win = []
         for r in wins:
@@ -663,8 +692,9 @@ async def run_worker() -> None:
                 unknown_win.append(r)
             else:
                 # 每期只计算一项和值命中；返还=该和值投注额×含本金倍率。
-                stake = int(re.search(rf"(?<!\d){value}/(\d+)", FIXED_BET_COMMAND).group(1))
-                total_return += stake * PAYOUT_MULTIPLIERS[value]
+                level = int(r.get("bet_level", 1))
+                stake = BET_STAKES[level][int(value)]
+                total_return += stake * PAYOUT_MULTIPLIERS[int(value)]
 
         if unknown_win:
             net_line = f"今日净盈亏：暂无法精确计算（{len(unknown_win)}笔中奖缺少可识别的和值）"
