@@ -442,10 +442,8 @@ class Engine:
         if sender_id == my_id or USER_NAME in text or not any(w in text for w in SUCCESS_WORDS):
             return "ignored", None
 
-        # Idempotency guard: the same Telegram trigger message may never
-        # create a second wager, even after the previous round was confirmed
-        # and active_key was cleared. A genuinely new message_id can trigger
-        # the next fixed-stake wager as usual.
+        # Idempotency guard: same trigger IDs are rejected. The permanent
+        # round-level lock below also rejects different trigger IDs in one issue.
         for old_round in self.s.get("rounds", {}).values():
             for old_attempt in old_round.get("attempts", []):
                 if int(old_attempt.get("trigger_message_id") or 0) == int(message_id):
@@ -459,10 +457,11 @@ class Engine:
             # wager for the same issue.
             return "issue_unknown", None
         key, r = begin_or_get_round(self.s, issue, trigger_ts)
-        # One wager maximum per issue, regardless of how many other-player
-        # success receipts arrive during that issue. A failed attempt may only
-        # be retried after an explicit personal failure receipt.
-        if r.get("attempts") and r.get("bet_status") not in ("failed_retryable",):
+        # STRICT PER-ISSUE LOCK: once any send attempt exists, this issue is
+        # permanently locked. Failure, uncertainty, or more trigger messages
+        # never permit a second wager. Only a separately identified new issue
+        # can create a new round.
+        if r.get("attempts"):
             return "locked", None
         # Winner-list settlement is no longer part of the fixed-stake workflow.
         # Each confirmed receipt closes this round; the next other-player success
@@ -530,10 +529,11 @@ class Engine:
         a["receipt_status"] = "confirmed" if success else "failed"
         a["receipt_ts"] = time.time()
         r["receipt_message_id"] = message_id
+        # Receipt records the result but never unlocks this issue.
         r["bet_status"] = "confirmed" if success else "failed_retryable"
-        if success and self.s.get("active_key") == key:
+        if self.s.get("active_key") == key:
             self.s["active_key"] = None
-        return "confirmed" if success else "failed_retryable"
+        return "confirmed" if success else "failed_locked"
 
     def attach_stop(
         self, issue: int, message_id: int, stop_ts: float
@@ -757,8 +757,8 @@ async def run_worker() -> None:
                 if result == "confirmed":
                     log.info("本人收到成功回执：本期已锁定，不再下注")
                     await retry_pending_winners()
-                elif result == "failed_retryable":
-                    log.warning("本人收到明确失败/封盘：只允许后续他人成功回执触发重试")
+                elif result == "failed_locked":
+                    log.warning("本人收到失败/封盘回执：本期仍永久锁定，不会再次下注")
                 else:
                     log.warning("本人回执未能唯一匹配当前尝试，保持原锁定：%s", result)
                 return
