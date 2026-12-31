@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PC28 Telegram follow-betting worker. Version 20.
+"""PC28 Telegram follow-betting worker. Version 21.
 
 Conservative correlation using Telegram event timestamps (not cross-chat message
 IDs), durable send locks, buffered winner lists, and name-only settlement.
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 20
+VERSION = 21
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -143,6 +143,9 @@ def fresh_state() -> dict[str, Any]:
         "paused": False,
         "pause_reason": "",
         "active_key": None,
+        "winner_list_boundary_seen": False,
+        "last_winner_fingerprint": None,
+        "last_winner_timestamp": None,
         "round_sequence": 0,
         "rounds": {},
         "pending_winner_lists": [],
@@ -185,7 +188,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         # first-level stake plan. Active send locks are still preserved below.
         old["level"] = 1
         migration_needs_review = False
-        if version in (10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
+        if version in (10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20):
             old["version"] = VERSION
             old.setdefault("round_sequence", 0)
             old.setdefault("active_key", None)
@@ -252,9 +255,11 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
                 s["pause_reason"] = (
                     "重启时发现发送中/已发送但未确认的投注；为防重复已锁定，需人工核对"
                 )
-        active = s.get("active_key")
-        if active in s["rounds"] and s["rounds"][active].get("bet_status") in ("confirmed", "settled"):
-            s["active_key"] = None
+        # Keep the active round locked after a personal receipt. Only a winner-list
+        # message closes the round and permits the next trigger to open a new one.
+        s.setdefault("winner_list_boundary_seen", False)
+        s.setdefault("last_winner_fingerprint", None)
+        s.setdefault("last_winner_timestamp", None)
         return s
     except Exception as exc:
         s = fresh_state()
@@ -449,14 +454,21 @@ class Engine:
                 if int(old_attempt.get("trigger_message_id") or 0) == int(message_id):
                     return "locked", None
 
-        issue = parse_issue(text)
-        active = self.s.get("active_key")
-        if issue is None and not active:
-            # Without an issue number or a current issue announcement, we cannot
-            # prove this is a new issue. Fail closed rather than risk a second
-            # wager for the same issue.
-            return "issue_unknown", None
-        key, r = begin_or_get_round(self.s, issue, trigger_ts)
+        # Recover a legacy active round after upgrade: older versions cleared
+        # active_key on personal success. Reattach the latest wager that has not
+        # yet been closed by a winner-list message, rather than opening a duplicate.
+        if not self.s.get("active_key"):
+            unfinished = [
+                (k, old) for k, old in self.s.get("rounds", {}).items()
+                if old.get("attempts") and not old.get("round_closed_by_winner_list")
+            ]
+            if unfinished:
+                key0, _ = max(unfinished, key=lambda item: int(item[1].get("attempts", [{}])[-1].get("trigger_message_id") or 0))
+                self.s["active_key"] = key0
+        # A winner-list message, not a numeric issue label, is the round boundary.
+        # Before the first list, the first trigger may start the initial round.
+        # After a list, the next trigger starts exactly one new round.
+        key, r = begin_or_get_round(self.s, None, trigger_ts)
         # STRICT PER-ISSUE LOCK: once any send attempt exists, this issue is
         # permanently locked. Failure, uncertainty, or more trigger messages
         # never permit a second wager. Only a separately identified new issue
@@ -531,8 +543,7 @@ class Engine:
         r["receipt_message_id"] = message_id
         # Receipt records the result but never unlocks this issue.
         r["bet_status"] = "confirmed" if success else "failed_retryable"
-        if self.s.get("active_key") == key:
-            self.s["active_key"] = None
+        # Keep this round active and locked until any winner-list message arrives.
         return "confirmed" if success else "failed_locked"
 
     def attach_stop(
@@ -729,7 +740,38 @@ async def run_worker() -> None:
     async def process_winner_list(
         mid: int, text: str, source: str, winner_ts: float
     ) -> None:
-        log.info("收到中奖名单；固定第一关模式不进行名单结算，也不改变投注金额")
+        # Any message containing the winner-list title closes the current round,
+        # regardless of whether the list contains our name or anyone else.
+        # Mirrored copies in the two chats are deduplicated by body + short time window.
+        fingerprint = winner_fingerprint(text)
+        previous_fp = state.get("last_winner_fingerprint")
+        previous_ts = state.get("last_winner_timestamp")
+        if (previous_fp == fingerprint and previous_ts is not None
+                and abs(float(winner_ts) - float(previous_ts)) <= 30):
+            log.info("重复/跨频道转发的中奖名单已去重；本期边界不重复推进")
+            return
+        state["last_winner_fingerprint"] = fingerprint
+        state["last_winner_timestamp"] = float(winner_ts)
+        old_key = state.get("active_key")
+        if not old_key:
+            unfinished = [
+                (k, old) for k, old in state.get("rounds", {}).items()
+                if old.get("attempts") and not old.get("round_closed_by_winner_list")
+            ]
+            if unfinished:
+                old_key, _ = max(unfinished, key=lambda item: int(item[1].get("attempts", [{}])[-1].get("trigger_message_id") or 0))
+        if old_key and old_key in state.get("rounds", {}):
+            old_round = state["rounds"][old_key]
+            old_round["winner_message_id"] = mid
+            old_round["winner_text"] = text
+            old_round["winner_ts"] = float(winner_ts)
+            old_round["round_closed_by_winner_list"] = True
+            old_round["round_closed_source"] = source
+            old_round["round_closed_at"] = float(winner_ts)
+        state["active_key"] = None
+        state["winner_list_boundary_seen"] = True
+        save_state(state)
+        log.info("收到开奖名单（来源=%s）；不论名单是否有人名，本期已结束，等待下一条他人成功回执开启新一期", source)
 
 
     async def on_bet(event):
@@ -779,12 +821,6 @@ async def run_worker() -> None:
             if WINNER_TITLE in text:
                 await process_winner_list(mid, text, "投注群", msg_ts)
                 return
-
-            if is_issue_announcement(text):
-                issue = parse_issue(text)
-                key, _ = begin_or_get_round(state, issue, msg_ts)
-                state["active_key"] = key
-                save_state(state)
 
             if (
                 sender_id == my_id or not sender_is_bot or USER_NAME in text
@@ -864,7 +900,7 @@ async def run_worker() -> None:
     report_task = asyncio.create_task(daily_report_loop())
     client.add_event_handler(on_bet, events.NewMessage(chats=bet_entity))
     client.add_event_handler(on_result, events.NewMessage(chats=result_entity))
-    log.info("V16修复版监听启动：完整中奖名单按唯一未结算本人成功投注结算；停止通知不作为名单结算前提；本人成功锁定；本人明确失败才可重试")
+    log.info("固定投注模式监听启动：任意开奖名单出现即结束本期；下一条他人成功回执开启新一期；每期只下注一次")
     try:
         await client.run_until_disconnected()
     finally:
