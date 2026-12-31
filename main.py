@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""PC28 Telegram follow-betting worker. Version 18.
+"""PC28 Telegram follow-betting worker. Version 20.
 
 Conservative correlation using Telegram event timestamps (not cross-chat message
 IDs), durable send locks, buffered winner lists, and name-only settlement.
@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 19
+VERSION = 20
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -185,7 +185,7 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         # first-level stake plan. Active send locks are still preserved below.
         old["level"] = 1
         migration_needs_review = False
-        if version in (10, 11, 12, 13, 14, 15, 16, 17, 18):
+        if version in (10, 11, 12, 13, 14, 15, 16, 17, 18, 19):
             old["version"] = VERSION
             old.setdefault("round_sequence", 0)
             old.setdefault("active_key", None)
@@ -296,6 +296,14 @@ def own_winner_status(text: str | None) -> str:
 def begin_or_get_round(
     state: dict[str, Any], issue: int | None = None, at_ts: float | None = None
 ) -> tuple[str, dict[str, Any]]:
+    # An explicitly identified issue must always reuse its existing round.
+    # This is the per-issue one-wager guard, including after a receipt confirms.
+    if issue is not None:
+        for existing_key, existing_round in state.get("rounds", {}).items():
+            if str(existing_round.get("issue")) == str(issue):
+                state["active_key"] = existing_key
+                return existing_key, existing_round
+
     active = state.get("active_key")
     if active and active in state["rounds"]:
         r = state["rounds"][active]
@@ -434,7 +442,28 @@ class Engine:
         if sender_id == my_id or USER_NAME in text or not any(w in text for w in SUCCESS_WORDS):
             return "ignored", None
 
-        key, r = begin_or_get_round(self.s, None, trigger_ts)
+        # Idempotency guard: the same Telegram trigger message may never
+        # create a second wager, even after the previous round was confirmed
+        # and active_key was cleared. A genuinely new message_id can trigger
+        # the next fixed-stake wager as usual.
+        for old_round in self.s.get("rounds", {}).values():
+            for old_attempt in old_round.get("attempts", []):
+                if int(old_attempt.get("trigger_message_id") or 0) == int(message_id):
+                    return "locked", None
+
+        issue = parse_issue(text)
+        active = self.s.get("active_key")
+        if issue is None and not active:
+            # Without an issue number or a current issue announcement, we cannot
+            # prove this is a new issue. Fail closed rather than risk a second
+            # wager for the same issue.
+            return "issue_unknown", None
+        key, r = begin_or_get_round(self.s, issue, trigger_ts)
+        # One wager maximum per issue, regardless of how many other-player
+        # success receipts arrive during that issue. A failed attempt may only
+        # be retried after an explicit personal failure receipt.
+        if r.get("attempts") and r.get("bet_status") not in ("failed_retryable",):
+            return "locked", None
         # Winner-list settlement is no longer part of the fixed-stake workflow.
         # Each confirmed receipt closes this round; the next other-player success
         # can create a fresh round using the same fixed command.
