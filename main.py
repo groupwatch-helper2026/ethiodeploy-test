@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Any
 
-VERSION = 18
+VERSION = 19
 TZ = ZoneInfo("Asia/Taipei")
 BET_CHAT = os.getenv("BET_CHAT", "fgyl20")
 RESULT_CHAT = os.getenv("RESULT_CHAT", "@pc28")
@@ -36,27 +36,18 @@ PAYOUT_MULTIPLIERS = {
     18: 18.0, 20: 27.0,
 }
 
-# 三关固定和值投注金额；每关按累计净利润目标反算，金额取整后
-# 各和值的实际净利润会有少量差异（不会低于目标）。
+# 永久固定第一关投注金额；每一期都使用同一组金额。
 BET_STAKES = {
     1: {8: 744, 9: 909, 10: 1042, 11: 1136, 12: 1230, 13: 1249,
         14: 1249, 15: 1230, 16: 1136, 17: 1042, 18: 909, 20: 606},
-    2: {8: 3880, 9: 4742, 10: 5437, 11: 5928, 12: 6418, 13: 6516,
-        14: 6516, 15: 6418, 16: 5928, 17: 5437, 18: 4742, 20: 3162},
-    3: {8: 17110, 9: 20912, 10: 23976, 11: 26140, 12: 28302, 13: 28734,
-        14: 28734, 15: 28302, 16: 26140, 17: 23976, 18: 20912, 20: 13942},
 }
-LEVEL_TARGET_PROFIT = {1: 3875, 2: 7750, 3: 11625}
-BET_TOTALS = {level: sum(stakes.values()) for level, stakes in BET_STAKES.items()}
-BET_LEVELS = {1: ("和值投注", "和值投注", BET_TOTALS[1]),
-              2: ("和值投注", "和值投注", BET_TOTALS[2]),
-              3: ("和值投注", "和值投注", BET_TOTALS[3])}
+BET_TOTALS = {1: sum(BET_STAKES[1].values())}
+BET_LEVELS = {1: ("固定第一关", "固定第一关", BET_TOTALS[1])}
 
 
-def command_for(level: int) -> str:
-    if level not in BET_STAKES:
-        raise ValueError(f"无效投注关数：{level}")
-    return " ".join(f"{value}/{BET_STAKES[level][value]}" for value in BET_STAKES[level])
+def command_for(level: int = 1) -> str:
+    # Ignore legacy level values: this worker always sends the fixed first plan.
+    return " ".join(f"{value}/{amount}" for value, amount in BET_STAKES[1].items())
 
 
 def stake_for(level: int) -> int:
@@ -189,19 +180,12 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
         old = json.loads(path.read_text("utf-8"))
         if not isinstance(old, dict) or type(old.get("level")) is not int:
             raise ValueError("状态文件结构或当前关数无效")
-        if old["level"] not in (1, 2, 3):
-            s = fresh_state()
-            s["paused"] = True
-            s["pause_reason"] = (
-                f"旧状态当前为第{old['level']}关，与新版三关方案不兼容；"
-                "已保留旧状态供人工核对，未自动改成第一关"
-            )
-            s["legacy_state"] = old
-            return s
-
         version = old.get("version")
+        # All historical progression levels are normalized to the permanent
+        # first-level stake plan. Active send locks are still preserved below.
+        old["level"] = 1
         migration_needs_review = False
-        if version in (10, 11, 12, 13, 14, 15, 16):
+        if version in (10, 11, 12, 13, 14, 15, 16, 17, 18):
             old["version"] = VERSION
             old.setdefault("round_sequence", 0)
             old.setdefault("active_key", None)
@@ -222,30 +206,12 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
                     r.setdefault("winner_ts", None)
                     for a in r.get("attempts", []):
                         a.setdefault("trigger_ts", None)
-            if migration_needs_review:
-                old["paused"] = True
-                old["pause_reason"] = (
-                    "旧版状态含有尚未结算且没有可靠时间戳的投注记录；已保留记录并暂停，"
-                    "需先核对该笔投注所属期号，不能自动猜测"
-                )
-        elif version == 17:
-            # V17 used a different 11-step betting plan. Preserve settled history,
-            # but pause if there is any active/unsettled record or a legacy level > 3.
-            old["version"] = VERSION
-            old.setdefault("rounds", {})
-            old.setdefault("pending_winner_lists", [])
-            old.setdefault("winner_fingerprints", [])
-            unsafe = old.get("level") not in (1, 2, 3)
-            for rr in old.get("rounds", {}).values():
-                if isinstance(rr, dict):
-                    if rr.get("bet_status") not in ("settled", "not_sent"):
-                        unsafe = True
-                    # Old V17 used a different fixed-stake command. Keep its
-                    # settled history but exclude it from new-plan accounting.
-                    rr["legacy_bet_plan"] = True
-            if unsafe:
-                old["paused"] = True
-                old["pause_reason"] = "V17旧11关状态含有关数不兼容或未结算投注；记录已保留，请先人工核对后再启用"
+            # Fixed-stake mode does not correlate winner lists or results;
+            # legacy event timestamps are therefore not needed for settlement.
+            old_pause = str(old.get("pause_reason", ""))
+            if any(term in old_pause for term in ("中奖名单", "关数不一致", "关数无效", "三关方案", "11关状态")):
+                old["paused"] = False
+                old["pause_reason"] = ""
         elif version != VERSION:
             s = fresh_state()
             s["level"] = old["level"]
@@ -265,9 +231,11 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
 
         s = fresh_state()
         s.update(old)
+        s["level"] = 1
         for key, r in s["rounds"].items():
             if isinstance(r, dict):
                 r.setdefault("result_sum", None)
+                r["bet_level"] = 1
             if not isinstance(r, dict) or r.get("bet_status") not in {
                 "not_sent", "sending", "sent", "send_uncertain",
                 "failed_retryable", "confirmed", "settled",
@@ -284,13 +252,16 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
                 s["pause_reason"] = (
                     "重启时发现发送中/已发送但未确认的投注；为防重复已锁定，需人工核对"
                 )
+        active = s.get("active_key")
+        if active in s["rounds"] and s["rounds"][active].get("bet_status") in ("confirmed", "settled"):
+            s["active_key"] = None
         return s
     except Exception as exc:
         s = fresh_state()
         # If JSON was readable and the prior level is valid, preserve it even
         # when another field is malformed. Never silently reset progression.
         try:
-            if isinstance(old, dict) and type(old.get("level")) is int and old["level"] in (1, 2, 3):
+            if isinstance(old, dict) and type(old.get("level")) is int and old["level"] in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
                 s["level"] = old["level"]
         except Exception:
             pass
@@ -352,7 +323,7 @@ def begin_or_get_round(
     seq = int(state.get("round_sequence", 0)) + 1
     state["round_sequence"] = seq
     key = f"round_{seq}"
-    r = make_round(issue, state["level"])
+    r = make_round(issue, 1)
     r["local_round_key"] = key
     state["rounds"][key] = r
     state["active_key"] = key
@@ -464,16 +435,9 @@ class Engine:
             return "ignored", None
 
         key, r = begin_or_get_round(self.s, None, trigger_ts)
-        unresolved = [
-            (old_key, old) for old_key, old in self.s["rounds"].items()
-            if old_key != key and old.get("bet_status") == "confirmed"
-            and not old.get("verified")
-        ]
-        if unresolved:
-            # Do not guess a level while an earlier confirmed wager is unsettled.
-            # The worker will resume only after that round is safely correlated
-            # and settled; this is an explicit safety hold, not a silent retry.
-            return "waiting_previous_settlement", None
+        # Winner-list settlement is no longer part of the fixed-stake workflow.
+        # Each confirmed receipt closes this round; the next other-player success
+        # can create a fresh round using the same fixed command.
 
         if r.get("bet_status") in ("confirmed", "settled", "sending", "sent", "send_uncertain"):
             return "locked", None
@@ -489,7 +453,8 @@ class Engine:
             })
             return "closing_skipped", key
 
-        r["bet_level"] = self.s["level"]
+        r["bet_level"] = 1
+        self.s["level"] = 1
         r["bet_status"] = "sending"
         r.setdefault("attempts", []).append({
             "number": len(r.get("attempts", [])) + 1,
@@ -537,6 +502,8 @@ class Engine:
         a["receipt_ts"] = time.time()
         r["receipt_message_id"] = message_id
         r["bet_status"] = "confirmed" if success else "failed_retryable"
+        if success and self.s.get("active_key") == key:
+            self.s["active_key"] = None
         return "confirmed" if success else "failed_retryable"
 
     def attach_stop(
@@ -664,57 +631,31 @@ async def run_worker() -> None:
         if state.get("daily_report_date") == day:
             return
 
-        settled = []
-        unsettled_today = 0
+        bet_count = 0
         for r in state.get("rounds", {}).values():
-            if r.get("legacy_bet_plan"):
-                continue
-            attempts = r.get("attempts", [])
-            if not attempts:
-                continue
-            trigger_ts = attempts[-1].get("trigger_ts")
-            trigger_day = datetime.fromtimestamp(float(trigger_ts), TZ).date().isoformat() if trigger_ts else None
-            if trigger_day != day:
-                continue
-            if r.get("bet_status") == "settled":
-                settled.append(r)
-            else:
-                unsettled_today += 1
+            for attempt in r.get("attempts", []):
+                trigger_ts = attempt.get("trigger_ts")
+                trigger_day = (
+                    datetime.fromtimestamp(float(trigger_ts), TZ).date().isoformat()
+                    if trigger_ts else None
+                )
+                if trigger_day == day and (
+                    attempt.get("send_message_id") is not None
+                    or attempt.get("receipt_message_id") is not None
+                ):
+                    bet_count += 1
 
-        wins = [r for r in settled if r.get("decision") == "present"]
-        losses = [r for r in settled if r.get("decision") == "absent"]
-        total_bet = sum(stake_for(int(r.get("bet_level", 1))) for r in settled)
-        total_return = 0.0
-        unknown_win = []
-        for r in wins:
-            value = r.get("result_sum")
-            if value not in PAYOUT_MULTIPLIERS:
-                unknown_win.append(r)
-            else:
-                # 每期只计算一项和值命中；返还=该和值投注额×含本金倍率。
-                level = int(r.get("bet_level", 1))
-                stake = BET_STAKES[level][int(value)]
-                total_return += stake * PAYOUT_MULTIPLIERS[int(value)]
-
-        if unknown_win:
-            net_line = f"今日净盈亏：暂无法精确计算（{len(unknown_win)}笔中奖缺少可识别的和值）"
-        else:
-            net = total_return - total_bet
-            net_line = f"今日净{'盈利' if net >= 0 else '亏损'}：{abs(net):,.2f} 元"
-
+        total_bet = bet_count * BET_TOTALS[1]
         report = (
-            f"📊 每日投注盈亏报告\n日期：{day}\n"
-            f"已结算投注：{len(settled)} 次\n"
-            f"中奖：{len(wins)} 次；未中奖：{len(losses)} 次\n"
-            f"已结算投注总额：{total_bet:,.2f} 元\n"
-            f"中奖返还：{'待核对' if unknown_win else f'{total_return:,.2f} 元'}\n"
-            f"{net_line}\n"
-            f"尚未结算：{unsettled_today} 笔（不计入盈亏）"
+            f"📊 每日投注记录报告\n日期：{day}\n"
+            f"投注次数：{bet_count} 次\n"
+            f"每次固定投注：{BET_TOTALS[1]:,} 元\n"
+            f"投注总额：{total_bet:,} 元"
         )
         await client.send_message(my_id, report)
         state["daily_report_date"] = day
         save_state(state)
-        log.info("每日盈亏报告已发送：%s", day)
+        log.info("每日投注记录报告已发送：%s", day)
 
     async def daily_report_loop() -> None:
         while True:
@@ -734,10 +675,10 @@ async def run_worker() -> None:
     )
     old_bet = int(state.get("last_bet_chat_id", 0))
     old_result = int(state.get("last_result_chat_id", 0))
-    if (old_bet and current_bet > old_bet) or (old_result and current_result > old_result):
+    if old_bet and current_bet > old_bet:
         state["paused"] = True
         state["pause_reason"] = (
-            "Worker离线期间群/频道出现新消息；为避免漏掉触发或开奖结算，先人工核对历史消息"
+            "Worker离线期间投注群出现新消息；为避免漏掉他人成功回执触发，先人工核对历史消息"
         )
         save_state(state)
         await client.disconnect()
@@ -747,98 +688,20 @@ async def run_worker() -> None:
     state["last_result_chat_id"] = current_result
     save_state(state)
     log.info(
-        "登录成功；投注群=%s；结果频道=%s；本人ID=%s；当前第%s关；AUTO_BET_ENABLED=%s",
-        BET_CHAT, RESULT_CHAT, my_id, state["level"], AUTO_BET_ENABLED,
+        "登录成功；投注群=%s；结果频道=%s；本人ID=%s；固定第一关；AUTO_BET_ENABLED=%s",
+        BET_CHAT, RESULT_CHAT, my_id, AUTO_BET_ENABLED,
     )
 
     async def retry_pending_winners() -> None:
-        """Retry buffered lists without losing an already attached round."""
-        pending = list(state.get("pending_winner_lists", []))
-        for item in pending:
-            key = item.get("round_key")
-            if key is not None:
-                if key not in state["rounds"]:
-                    log.error("暂存名单指向不存在的投注记录，保留待核对")
-                    continue
-            else:
-                key = Engine(state).attach_winner(
-                    int(item["message_id"]), item["text"],
-                    float(item["timestamp"]), item.get("issue"),
-                )
-                if key is None:
-                    continue
-                item["round_key"] = key
-                save_state(state)
-
-            decision = settle_round(state, key)
-            if decision in ("present", "absent"):
-                r = state["rounds"][key]
-                log.info(
-                    "第%s期中奖名单结算：%s；当前第%s关",
-                    r.get("stop_issue", r.get("issue")), decision, state["level"],
-                )
-                state["pending_winner_lists"].remove(item)
-                save_state(state)
-            elif decision == "paused":
-                log.error("中奖名单无法确认完整，已暂停")
-                save_state(state)
+        # Kept as a compatibility shim for existing call sites. Winner lists do
+        # not affect fixed-stake betting, progression, or retry eligibility.
+        return
 
     async def process_winner_list(
         mid: int, text: str, source: str, winner_ts: float
     ) -> None:
-        # Use Telegram message identity, not body hash: two different rounds
-        # can legitimately have identical winner-list text.
-        existing = next((
-            x for x in state.get("pending_winner_lists", [])
-            if x.get("source") == source
-            and int(x.get("message_id", -1)) == mid
-        ), None)
-        if existing is not None:
-            await retry_pending_winners()
-            return
+        log.info("收到中奖名单；固定第一关模式不进行名单结算，也不改变投注金额")
 
-        issue = parse_issue(text)
-        key = Engine(state).attach_winner(mid, text, winner_ts, issue)
-        if key is None:
-            state.setdefault("pending_winner_lists", []).append({
-                "message_id": mid,
-                "text": text,
-                "source": source,
-                "timestamp": winner_ts,
-                "issue": issue,
-                "round_key": None,
-            })
-            log.warning(
-                "%s收到中奖名单，暂时无法唯一关联；已暂存，暂不判输、不推进关数",
-                source,
-            )
-            save_state(state)
-            return
-
-        decision = settle_round(state, key)
-        if decision == "waiting":
-            state.setdefault("pending_winner_lists", []).append({
-                "message_id": mid,
-                "text": text,
-                "source": source,
-                "timestamp": winner_ts,
-                "issue": issue,
-                "round_key": key,
-            })
-        save_state(state)
-        r = state["rounds"][key]
-        if decision in ("present", "absent"):
-            log.info(
-                "第%s期中奖名单结算：%s；当前第%s关",
-                r.get("stop_issue", r.get("issue")), decision, state["level"],
-            )
-        elif decision == "paused":
-            log.error("中奖名单无法确认完整，已暂停")
-        elif decision == "waiting":
-            log.warning(
-                "中奖名单已关联到%s，但投注尚未确认成功；名单已暂存等待本人回执",
-                key,
-            )
 
     async def on_bet(event):
         async with lock:
